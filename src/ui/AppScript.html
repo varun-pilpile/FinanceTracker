@@ -1,0 +1,1265 @@
+<script>
+  let appState = null;
+  let spendingChartObj = null;
+  let liquidityChartObj = null;
+  let benchmarkChartObj = null;
+  let mfSearchTarget = 'cmp';
+
+  const QUICK_CATEGORIES = [
+    'Food & Dining', 'Groceries', 'Transport & Fuel',
+    'Shopping', 'Bills & Utilities', 'Health & Medical', 'Transfer / CC Bill'
+  ];
+
+  function inr(v) {
+    const n = Number(v) || 0;
+    const sign = n < 0 ? '-' : '';
+    return sign + '₹' + Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function esc(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    setTimeout(() => el.classList.add('hidden'), 3500);
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll('.tab-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.tab === tabName);
+    });
+    document.querySelectorAll('.tab-panel').forEach(p => {
+      p.classList.toggle('active', p.id === 'tab-' + tabName);
+    });
+  }
+
+  let currentAccessKey = '';
+
+  function getAccessKey_() {
+    if (!currentAccessKey) {
+      currentAccessKey = document.body.dataset.accessKey || '';
+    }
+    return currentAccessKey;
+  }
+
+  function setGlobalError_(msg) {
+    let banner = document.getElementById('globalErrorBanner');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'globalErrorBanner';
+      banner.style.cssText = 'background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:0.875rem;font-weight:600;display:none;';
+      const shell = document.querySelector('.app-shell');
+      const nav = document.getElementById('navTabs');
+      if (shell && nav) nav.insertAdjacentElement('afterend', banner);
+    }
+    if (msg) {
+      banner.textContent = msg;
+      banner.style.display = 'block';
+    } else {
+      banner.textContent = '';
+      banner.style.display = 'none';
+    }
+  }
+
+  function callServer(fnName, ...args) {
+    return new Promise((resolve, reject) => {
+      google.script.run
+        .withSuccessHandler(res => {
+          setGlobalError_('');
+          resolve(res);
+        })
+        .withFailureHandler(err => {
+          const msg = err && err.message ? err.message : String(err);
+          setGlobalError_('Server Error: ' + msg);
+          showToast('Error: ' + msg);
+          reject(err);
+        })[fnName](getAccessKey_(), ...args);
+    });
+  }
+
+  async function loadState(monthKey) {
+    const data = await callServer('apiGetDashboardState', monthKey || null);
+    if (!data || !data.spending) {
+      setGlobalError_('Could not load data from Google Sheets. Ensure this script is bound to your Google Sheet or SPREADSHEET_ID is set in Script Properties.');
+      return;
+    }
+    renderState(data);
+  }
+
+  function renderState(data) {
+    appState = data;
+    document.getElementById('lastSyncLabel').textContent = data.settings.LAST_SYNC_AT
+      ? 'Last Gmail sync: ' + data.settings.LAST_SYNC_AT
+      : 'Not synced yet';
+
+    populateSelectOptions(data);
+    renderAccounts(data.accounts, data.investments.cashBalance);
+    renderSpending(data.spending, data.pending);
+    renderPending(data.pending, data.categories);
+    renderRulesTable();
+    renderInvestments(data.investments, data.settings);
+  }
+
+  function populateSelectOptions(data) {
+    const monthSel = document.getElementById('monthSelector');
+    monthSel.innerHTML = data.availableMonths.map(m =>
+      `<option value="${esc(m)}" ${m === data.monthKey ? 'selected' : ''}>${esc(m)}</option>`
+    ).join('');
+
+    const benchOpts = data.benchmarks.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('') +
+      '<option value="__CUSTOM__">Custom Ticker / AMFI / Fixed %</option>';
+
+    const hBench = document.getElementById('holdingsBenchmarkSelect');
+    if (!hBench.innerHTML) {
+      hBench.innerHTML = benchOpts;
+      hBench.value = data.settings.DEFAULT_BENCHMARK_ID || 'NIFTY50';
+      hBench.onchange = () => {
+        document.getElementById('holdingsCustomBenchmark').classList.toggle('hidden', hBench.value !== '__CUSTOM__');
+      };
+    }
+
+    const cBench = document.getElementById('cmpBenchmarkSelect');
+    if (!cBench.innerHTML) {
+      cBench.innerHTML = benchOpts;
+      cBench.value = data.settings.DEFAULT_BENCHMARK_ID || 'NIFTY50';
+    }
+
+    const sBench = document.getElementById('sDefaultBenchmark');
+    sBench.innerHTML = data.benchmarks.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');
+    sBench.value = data.settings.DEFAULT_BENCHMARK_ID || 'NIFTY50';
+
+    document.getElementById('mTxCategory').innerHTML = data.categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+    document.getElementById('eTxCategory').innerHTML = data.categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+    document.getElementById('nrCategory').innerHTML = data.categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+
+    const txFilterSel = document.getElementById('txFilterCategory');
+    const prevFilter = txFilterSel.value;
+    txFilterSel.innerHTML = '<option value="">All Categories</option>' +
+      ['Uncategorized'].concat(data.categories).map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+    if (prevFilter) txFilterSel.value = prevFilter;
+
+    const rulesFilterSel = document.getElementById('rulesFilterCategory');
+    const prevRuleFilter = rulesFilterSel.value;
+    rulesFilterSel.innerHTML = '<option value="">All Categories</option>' +
+      data.categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+    if (prevRuleFilter) rulesFilterSel.value = prevRuleFilter;
+
+    document.getElementById('hAssetClass').innerHTML = data.assetClasses.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+    document.getElementById('hBenchmark').innerHTML = '<option value="">Use Dashboard Selection</option>' +
+      data.benchmarks.map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');
+
+    const goalOpts = '<option value="">Unassigned</option>' +
+      data.investments.goals.map(g => `<option value="${esc(g.GoalName)}">${esc(g.GoalName)}</option>`).join('');
+    document.getElementById('hGoal').innerHTML = goalOpts;
+
+    const marketHoldings = data.investments.holdings.filter(h => h.DataSource === 'amfi' || h.DataSource === 'yahoo');
+    document.getElementById('cmpHoldingSelect').innerHTML = '<option value="">-- Custom Mutual Fund / Share --</option>' +
+      marketHoldings.map(h => `<option value="${esc(h.HoldingId)}">${esc(h.Name)} (${esc(h.TickerOrSchemeCode)})</option>`).join('');
+  }
+
+  function renderAccounts(accounts, totalCash) {
+    document.getElementById('totalCashPill').textContent = 'Cash Balance: ' + inr(totalCash);
+    const grid = document.getElementById('accountsGrid');
+    if (!accounts || accounts.length === 0) {
+      grid.innerHTML = '<div class="card muted">No bank accounts synced yet. Run "Sync Gmail" to extract latest balances from bank alerts.</div>';
+      return;
+    }
+    grid.innerHTML = accounts.map(a => {
+      const hasBal = a.LatestBalance !== '' && a.LatestBalance !== null && a.LatestBalance !== undefined;
+      const isCash = a.IncludeInCashBalance === true || String(a.IncludeInCashBalance).toUpperCase() === 'TRUE';
+      return `
+        <div class="account-card">
+          <div class="acct-meta">${esc(a.Institution)} • ${esc(a.AccountType)}</div>
+          <div class="acct-bal">${hasBal ? inr(a.LatestBalance) : 'Balance N/A'}</div>
+          <div class="acct-meta">${esc(a.AccountKey)}${isCash ? '' : ' (Credit Limit)'}</div>
+          <div class="acct-meta">${a.BalanceUpdatedAt ? 'As of ' + esc(a.BalanceUpdatedAt) : 'No balance email yet'}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderSpending(spending, pending) {
+    document.getElementById('kpiTotalSpent').textContent = inr(spending.totalSpent);
+    document.getElementById('kpiTotalIncome').textContent = inr(spending.totalIncome);
+    document.getElementById('kpiTotalTransfers').textContent = inr(spending.totalTransfers);
+    document.getElementById('kpiPendingCount').textContent = String(pending.length);
+    document.getElementById('txMonthLabel').textContent = spending.monthKey;
+
+    const badge = document.getElementById('pendingBadge');
+    const banner = document.getElementById('pendingAlertBanner');
+    if (pending.length > 0) {
+      badge.textContent = String(pending.length);
+      badge.classList.remove('hidden');
+      banner.classList.remove('hidden');
+      document.getElementById('pendingAlertText').textContent =
+        `${pending.length} unclear spending(s) totaling ${inr(spending.pendingAmount)} need categorization`;
+    } else {
+      badge.classList.add('hidden');
+      banner.classList.add('hidden');
+    }
+
+    // Category Table
+    const catWrap = document.getElementById('categoryTableWrap');
+    if (!spending.byCategory.length) {
+      catWrap.innerHTML = '<p class="muted">No debit spendings recorded for this month.</p>';
+    } else {
+      catWrap.innerHTML = `
+        <table>
+          <thead><tr><th>Category</th><th>Count</th><th>Spent</th><th>Share</th></tr></thead>
+          <tbody>
+            ${spending.byCategory.map(c => `
+              <tr>
+                <td>${esc(c.category)}</td>
+                <td>${c.count}</td>
+                <td><strong>${inr(c.amount)}</strong></td>
+                <td>${c.pct}%</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    // Spending Chart
+    if (typeof Chart !== 'undefined') {
+      const ctx = document.getElementById('spendingChart').getContext('2d');
+      if (spendingChartObj) spendingChartObj.destroy();
+      const labels = spending.byCategory.map(c => c.category);
+      const vals = spending.byCategory.map(c => c.amount);
+      spendingChartObj = new Chart(ctx, {
+        type: 'doughnut',
+        data: {
+          labels: labels.length ? labels : ['No Spend'],
+          datasets: [{
+            data: vals.length ? vals : [1],
+            backgroundColor: vals.length
+              ? ['#2563eb', '#16a34a', '#f59e0b', '#dc2626', '#7c3aed', '#0891b2', '#db2777', '#64748b', '#0d9488']
+              : ['#e2e8f0']
+          }]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+      });
+    }
+
+    // Recent Transactions
+    renderTransactionsTable();
+  }
+
+  function renderTransactionsTable() {
+    const txWrap = document.getElementById('recentTxTableWrap');
+    if (!appState || !appState.spending) return;
+    const allTx = appState.spending.transactions || [];
+    const q = (document.getElementById('txSearchInput').value || '').trim().toLowerCase();
+    const catFilter = document.getElementById('txFilterCategory').value || '';
+
+    const filtered = allTx.filter(t => {
+      if (catFilter && String(t.Category || 'Uncategorized') !== catFilter) return false;
+      if (q) {
+        const hay = [t.Merchant, t.Description, t.Category, t.Note, t.AccountKey].join(' ').toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      txWrap.innerHTML = '<p class="muted">No matching transactions in ' + esc(appState.spending.monthKey) + '.</p>';
+      return;
+    }
+
+    txWrap.innerHTML = `
+      <table>
+        <thead><tr><th>Date</th><th>Merchant</th><th>Category</th><th>Mode</th><th>Type</th><th>Amount</th><th>Action</th></tr></thead>
+        <tbody>
+          ${filtered.map(t => `
+            <tr>
+              <td>${esc(String(t.TxDate).slice(0, 10))}</td>
+              <td>${esc(t.Merchant)}${t.Note ? '<div class="muted">' + esc(t.Note) + '</div>' : ''}</td>
+              <td>${esc(t.Category)}</td>
+              <td>${esc(t.PaymentMode)}</td>
+              <td>${esc(t.TxType)}</td>
+              <td><strong>${inr(t.Amount)}</strong></td>
+              <td><button type="button" class="btn btn-ghost btn-sm" onclick="openEditTxModal('${esc(t.TxId)}')">Edit</button></td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderPending(pending, categories) {
+    const wrap = document.getElementById('pendingList');
+    document.getElementById('btnSaveAllPending').classList.toggle('hidden', pending.length === 0);
+
+    if (!pending.length) {
+      wrap.innerHTML = '<div class="card"><strong>All caught up!</strong><p class="muted">No unclear spendings remain. Once categorized, spendings will never prompt again.</p></div>';
+      return;
+    }
+
+    wrap.innerHTML = pending.map(tx => `
+      <div class="pending-card" data-tx-id="${esc(tx.TxId)}">
+        <div class="pending-top">
+          <div>
+            <strong>${esc(tx.Merchant)}</strong>
+            <div class="muted">${esc(tx.TxDate)} • ${esc(tx.PaymentMode)} • ${esc(tx.AccountKey)}</div>
+            <div class="muted" style="margin-top:4px;">${esc(String(tx.Description || '').slice(0, 110))}</div>
+          </div>
+          <div class="pending-amt">${inr(tx.Amount)}</div>
+        </div>
+        <div class="chip-row">
+          ${QUICK_CATEGORIES.map(c => `
+            <button type="button" class="cat-chip" onclick="pickChip(this, '${esc(tx.TxId)}', '${esc(c)}')">${esc(c)}</button>
+          `).join('')}
+        </div>
+        <div class="inline-controls">
+          <select class="input pending-cat-select" data-tx-id="${esc(tx.TxId)}">
+            <option value="">-- Choose Category --</option>
+            ${categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
+          </select>
+          <input type="text" class="input pending-note-input" placeholder="Note (optional)" />
+          <label class="checkbox-row" style="font-size:0.8rem;">
+            <input type="checkbox" class="pending-rule-chk" /> Save rule
+          </label>
+          <button type="button" class="btn btn-primary btn-sm" onclick="saveSinglePending('${esc(tx.TxId)}')">Save</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function pickChip(btn, txId, category) {
+    const card = btn.closest('.pending-card');
+    card.querySelectorAll('.cat-chip').forEach(c => c.classList.remove('selected'));
+    btn.classList.add('selected');
+    card.querySelector('.pending-cat-select').value = category;
+  }
+
+  function collectPendingUpdate(card) {
+    const cat = card.querySelector('.pending-cat-select').value;
+    if (!cat) return null;
+    return {
+      txId: card.dataset.txId,
+      category: cat,
+      note: card.querySelector('.pending-note-input').value.trim(),
+      createRule: card.querySelector('.pending-rule-chk').checked
+    };
+  }
+
+  async function saveSinglePending(txId) {
+    const card = document.querySelector(`.pending-card[data-tx-id="${txId}"]`);
+    const upd = collectPendingUpdate(card);
+    if (!upd) {
+      showToast('Please choose a category first.');
+      return;
+    }
+    const state = await callServer('apiCategorizePending', [upd], document.getElementById('monthSelector').value);
+    renderState(state);
+    showToast('Spending categorized!');
+  }
+
+  async function saveAllPending() {
+    const cards = Array.from(document.querySelectorAll('.pending-card'));
+    const updates = cards.map(collectPendingUpdate).filter(Boolean);
+    if (!updates.length) {
+      showToast('Select at least one category first.');
+      return;
+    }
+    const state = await callServer('apiCategorizePending', updates, document.getElementById('monthSelector').value);
+    renderState(state);
+    showToast(`Saved ${updates.length} categorization(s)!`);
+  }
+
+  function renderInvestments(inv, settings) {
+    document.getElementById('kpiNetWorth').textContent = inr(inv.totalNetWorth);
+    document.getElementById('kpiNetWorthSub').textContent = `Cash ${inr(inv.cashBalance)} + Inv ${inr(inv.totalInvestments)} − Debt ${inr(inv.liabilities)}`;
+    document.getElementById('kpiLiquid').textContent = inr(inv.totalLiquidAssets);
+    document.getElementById('kpiLiquidPct').textContent = `${inv.liquidPct}% of gross assets`;
+    document.getElementById('kpiNonLiquid').textContent = inr(inv.totalNonLiquidAssets);
+    document.getElementById('kpiNonLiquidPct').textContent = `${inv.nonLiquidPct}% of gross assets`;
+    document.getElementById('kpiLiabilities').textContent = inr(inv.liabilities);
+
+    if (typeof Chart !== 'undefined') {
+      const ctx = document.getElementById('liquidityChart').getContext('2d');
+      if (liquidityChartObj) liquidityChartObj.destroy();
+      const hasAssets = inv.totalLiquidAssets > 0 || inv.totalNonLiquidAssets > 0;
+      liquidityChartObj = new Chart(ctx, {
+        type: 'doughnut',
+        data: {
+          labels: hasAssets ? ['Liquid Assets', 'Non-Liquid Assets'] : ['No Assets'],
+          datasets: [{
+            data: hasAssets ? [inv.totalLiquidAssets, inv.totalNonLiquidAssets] : [1],
+            backgroundColor: hasAssets ? ['#16a34a', '#2563eb'] : ['#e2e8f0']
+          }]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+      });
+    }
+
+    // Goals
+    const goalsWrap = document.getElementById('goalsList');
+    if (!inv.goals.length) {
+      goalsWrap.innerHTML = '<p class="muted">No goals yet. Add a goal and assign holdings/accounts to track progress.</p>';
+    } else {
+      goalsWrap.innerHTML = inv.goals.map(g => {
+        const pct = Math.min(100, g.ProgressPct);
+        return `
+          <div class="goal-card">
+            <div class="card-header-row">
+              <strong>${esc(g.GoalName)}</strong>
+              <div>
+                <span class="status-pill ${g.Status === 'Achieved' ? 'status-green' : 'status-neutral'}">${g.ProgressPct}%</span>
+                <button class="btn btn-ghost btn-sm" onclick="editGoal('${esc(g.GoalId)}')">Edit</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteGoal('${esc(g.GoalId)}')">×</button>
+              </div>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+            <div class="muted">
+              Saved: <strong>${inr(g.SavedAmount)}</strong> •
+              Remaining: <strong>${inr(g.RemainingAmount)}</strong> •
+              Target: ${inr(g.TargetAmount)} ${g.TargetDate ? 'by ' + esc(g.TargetDate) : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    // Holdings with Green / Red benchmark highlight
+    const holdingsWrap = document.getElementById('holdingsList');
+    if (!inv.holdings.length) {
+      holdingsWrap.innerHTML = '<p class="muted">No holdings yet. Click "+ Add Holding" to add Mutual Funds, Shares, FDs, PPF, or Real Estate.</p>';
+    } else {
+      holdingsWrap.innerHTML = inv.holdings.map(h => {
+        const hlClass = h.HighlightColor === 'green'
+          ? 'holding-green'
+          : (h.HighlightColor === 'red' ? 'holding-red' : '');
+        const pillClass = h.HighlightColor === 'green'
+          ? 'status-green'
+          : (h.HighlightColor === 'red' ? 'status-red' : 'status-neutral');
+        const hasPerf = h.BenchmarkStatus && h.BenchmarkStatus !== 'N/A';
+        const alphaTxt = h.AlphaPct !== '' && h.AlphaPct !== null && h.AlphaPct !== undefined
+          ? (Number(h.AlphaPct) >= 0 ? '+' : '') + Number(h.AlphaPct).toFixed(2) + '%'
+          : '';
+        const canCompare = h.DataSource === 'amfi' || h.DataSource === 'yahoo';
+
+        return `
+          <div class="holding-card ${hlClass}">
+            <div>
+              <strong>${esc(h.Name)}</strong>
+              <span class="status-pill status-neutral">${esc(h.Liquidity)}</span>
+              ${hasPerf ? `<span class="status-pill ${pillClass}">${esc(h.BenchmarkStatus)} (${alphaTxt})</span>` : ''}
+              <div class="muted">
+                ${esc(h.AssetClass)}
+                ${h.GoalName ? ' • Goal: <strong>' + esc(h.GoalName) + '</strong>' : ''}
+                ${h.TickerOrSchemeCode ? ' • Code: ' + esc(h.TickerOrSchemeCode) : ''}
+              </div>
+              ${hasPerf ? `
+                <div class="muted">
+                  Asset Return: <strong>${Number(h.AssetReturnPct).toFixed(2)}%</strong> vs
+                  ${esc(h.BenchmarkCode || 'Benchmark')}: <strong>${Number(h.BenchmarkReturnPct).toFixed(2)}%</strong>
+                </div>
+              ` : ''}
+            </div>
+            <div style="text-align:right;">
+              <div style="font-size:1.1rem;font-weight:700;">${inr(h.CurrentValue)}</div>
+              <div class="muted">Invested: ${inr(h.InvestedAmount)}</div>
+              <div class="inline-controls" style="margin-top:6px;justify-content:flex-end;">
+                ${canCompare ? `<button class="btn btn-secondary btn-sm" onclick="jumpToCompare('${esc(h.HoldingId)}')">Chart</button>` : ''}
+                <button class="btn btn-ghost btn-sm" onclick="editHolding('${esc(h.HoldingId)}')">Edit</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteHolding('${esc(h.HoldingId)}')">×</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  async function syncGmail() {
+    const btn = document.getElementById('btnSync');
+    btn.disabled = true;
+    btn.textContent = 'Syncing...';
+    try {
+      const state = await callServer('apiSyncGmailNow', document.getElementById('monthSelector').value);
+      renderState(state);
+      const r = state.syncResult || {};
+      showToast(`Scanned ${r.scannedMessages || 0} email(s): imported ${r.importedCount || 0}, skipped ${r.skippedDuplicates || 0}.`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Sync Gmail';
+    }
+  }
+
+  function onMonthChange() {
+    loadState(document.getElementById('monthSelector').value);
+  }
+
+  async function evaluateHoldingsBenchmark() {
+    const sel = document.getElementById('holdingsBenchmarkSelect').value;
+    const benchmarkId = sel === '__CUSTOM__'
+      ? document.getElementById('holdingsCustomBenchmark').value.trim()
+      : sel;
+    if (!benchmarkId) {
+      showToast('Enter a custom benchmark symbol or AMFI code.');
+      return;
+    }
+    const range = document.getElementById('holdingsRangeSelect').value;
+    const btn = document.getElementById('btnEvalHoldings');
+    btn.disabled = true;
+    btn.textContent = 'Evaluating...';
+    try {
+      const state = await callServer(
+        'apiEvaluateAllHoldingsBenchmark',
+        { benchmarkId, range },
+        document.getElementById('monthSelector').value
+      );
+      renderState(state);
+      showToast(`Evaluated ${state.benchmarkEval.evaluatedCount} market holding(s).`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Compare & Highlight';
+    }
+  }
+
+  function jumpToCompare(holdingId) {
+    switchTab('benchmark');
+    document.getElementById('cmpHoldingSelect').value = holdingId;
+    onCmpHoldingSelectChange();
+    runBenchmarkComparison();
+  }
+
+  function onCmpHoldingSelectChange() {
+    const id = document.getElementById('cmpHoldingSelect').value;
+    if (!id || !appState) return;
+    const h = appState.investments.holdings.find(x => x.HoldingId === id);
+    if (!h) return;
+    document.getElementById('cmpAssetSource').value = h.DataSource === 'yahoo' ? 'yahoo' : 'amfi';
+    document.getElementById('cmpAssetCode').value = h.TickerOrSchemeCode || '';
+    document.getElementById('cmpInvested').value = h.InvestedAmount || '';
+    if (h.BenchmarkCode) {
+      const benchSel = document.getElementById('cmpBenchmarkSelect');
+      const hasOption = Array.from(benchSel.options).some(o => o.value === h.BenchmarkCode);
+      if (hasOption) {
+        benchSel.value = h.BenchmarkCode;
+      } else {
+        benchSel.value = '__CUSTOM__';
+        document.getElementById('cmpCustomBenchmark').value = h.BenchmarkCode;
+      }
+      onCmpBenchmarkChange();
+    }
+  }
+
+  function onCmpBenchmarkChange() {
+    const isCustom = document.getElementById('cmpBenchmarkSelect').value === '__CUSTOM__';
+    document.getElementById('cmpCustomBenchmark').classList.toggle('hidden', !isCustom);
+  }
+
+  async function runBenchmarkComparison() {
+    const selBench = document.getElementById('cmpBenchmarkSelect').value;
+    const benchmarkId = selBench === '__CUSTOM__'
+      ? document.getElementById('cmpCustomBenchmark').value.trim()
+      : selBench;
+
+    const holdingId = document.getElementById('cmpHoldingSelect').value;
+    const h = holdingId && appState ? appState.investments.holdings.find(x => x.HoldingId === holdingId) : null;
+
+    const params = {
+      assetSource: document.getElementById('cmpAssetSource').value,
+      assetCode: document.getElementById('cmpAssetCode').value.trim(),
+      assetName: h ? h.Name : '',
+      benchmarkId: benchmarkId || 'NIFTY50',
+      range: document.getElementById('cmpRange').value,
+      customStartDate: h ? h.PurchaseDate : '',
+      investedAmount: document.getElementById('cmpInvested').value
+    };
+
+    if (!params.assetCode) {
+      showToast('Enter an AMFI scheme code or stock ticker.');
+      return;
+    }
+
+    const btn = document.getElementById('btnRunCompare');
+    btn.disabled = true;
+    btn.textContent = 'Loading...';
+    try {
+      const res = await callServer('apiCompareWithBenchmark', params);
+      renderComparisonResult(res);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Run Benchmark Comparison';
+    }
+  }
+
+  function renderComparisonResult(res) {
+    document.getElementById('cmpResultWrap').classList.remove('hidden');
+    const banner = document.getElementById('cmpVerdictBanner');
+    const isGreen = res.highlightColor === 'green';
+    banner.className = 'verdict-banner ' + (isGreen ? 'verdict-green' : 'verdict-red');
+    banner.textContent = `${res.assetName} is ${res.status} ${res.benchmarkName} (${res.alphaPct >= 0 ? '+' : ''}${res.alphaPct}% Alpha from ${res.startDate} to ${res.endDate})`;
+
+    document.getElementById('cmpAssetReturnLabel').textContent = res.assetName + ' Return';
+    document.getElementById('cmpAssetReturn').textContent = (res.assetReturnPct >= 0 ? '+' : '') + res.assetReturnPct + '%';
+    document.getElementById('cmpAssetCagr').textContent = res.assetCagrPct !== null ? `CAGR: ${res.assetCagrPct}%` : 'Period < 1Y';
+
+    document.getElementById('cmpBenchReturnLabel').textContent = res.benchmarkName + ' Return';
+    document.getElementById('cmpBenchReturn').textContent = (res.benchmarkReturnPct >= 0 ? '+' : '') + res.benchmarkReturnPct + '%';
+    document.getElementById('cmpBenchCagr').textContent = res.benchmarkCagrPct !== null ? `CAGR: ${res.benchmarkCagrPct}%` : 'Period < 1Y';
+
+    const alphaEl = document.getElementById('cmpAlpha');
+    alphaEl.textContent = (res.alphaPct >= 0 ? '+' : '') + res.alphaPct + '%';
+    alphaEl.className = 'kpi-value ' + (isGreen ? 'text-green' : 'text-red');
+
+    document.getElementById('cmpBenchValue').textContent = res.benchmarkEquivalentValue !== null
+      ? inr(res.benchmarkEquivalentValue) + ` (vs ${inr(res.assetSimulatedValue)})`
+      : 'Enter Invested ₹';
+
+    if (typeof Chart !== 'undefined') {
+      const ctx = document.getElementById('benchmarkChart').getContext('2d');
+      if (benchmarkChartObj) benchmarkChartObj.destroy();
+      benchmarkChartObj = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: res.dates,
+          datasets: [
+            {
+              label: res.assetName,
+              data: res.assetSeries,
+              borderColor: isGreen ? '#16a34a' : '#dc2626',
+              backgroundColor: 'transparent',
+              borderWidth: 2.2,
+              pointRadius: 0
+            },
+            {
+              label: res.benchmarkName,
+              data: res.benchmarkSeries,
+              borderColor: '#475569',
+              backgroundColor: 'transparent',
+              borderDash: [5, 4],
+              borderWidth: 2,
+              pointRadius: 0
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { position: 'bottom' } }
+        }
+      });
+    }
+  }
+
+  /* Modals */
+  function hideAllModals() {
+    document.getElementById('modalBackdrop').classList.add('hidden');
+    document.querySelectorAll('.modal').forEach(m => m.classList.add('hidden'));
+  }
+
+  function closeModals(e) {
+    if (e.target.id === 'modalBackdrop') hideAllModals();
+  }
+
+  function showModal(id) {
+    hideAllModals();
+    document.getElementById('modalBackdrop').classList.remove('hidden');
+    document.getElementById(id).classList.remove('hidden');
+  }
+
+  function openManualTxModal() {
+    document.getElementById('mTxDate').value = new Date().toISOString().slice(0, 10);
+    document.getElementById('mTxAmount').value = '';
+    document.getElementById('mTxMerchant').value = '';
+    document.getElementById('mTxNote').value = '';
+    showModal('manualTxModal');
+  }
+
+  async function submitManualTx() {
+    const payload = {
+      date: document.getElementById('mTxDate').value,
+      amount: document.getElementById('mTxAmount').value,
+      merchant: document.getElementById('mTxMerchant').value,
+      category: document.getElementById('mTxCategory').value,
+      txType: document.getElementById('mTxType').value,
+      note: document.getElementById('mTxNote').value
+    };
+    const state = await callServer('apiAddManualTransaction', payload, document.getElementById('monthSelector').value);
+    hideAllModals();
+    renderState(state);
+    showToast('Transaction added.');
+  }
+
+  function openEditTxModal(txId) {
+    if (!appState || !appState.spending) return;
+    const t = (appState.spending.transactions || []).find(x => x.TxId === txId);
+    if (!t) return;
+    document.getElementById('eTxId').value = t.TxId;
+    document.getElementById('eTxInfo').innerHTML = `
+      <strong>${esc(t.Merchant)}</strong> • <strong>${inr(t.Amount)}</strong><br>
+      ${esc(t.TxDate)} • ${esc(t.PaymentMode)} • ${esc(t.AccountKey)}<br>
+      <span class="muted">${esc(String(t.Description || '').slice(0, 140))}</span>
+    `;
+    const catSel = document.getElementById('eTxCategory');
+    catSel.value = t.Category && t.Category !== 'Uncategorized' ? t.Category : 'Other';
+    document.getElementById('eTxType').value = t.TxType || 'Debit';
+    document.getElementById('eTxNote').value = t.Note || '';
+    document.getElementById('eTxCreateRule').checked = false;
+    document.getElementById('eTxRulePattern').value = t.Merchant || '';
+    document.getElementById('eTxApplyMatching').checked = false;
+    showModal('editTxModal');
+  }
+
+  function onEditTxCategoryChange() {
+    const cat = document.getElementById('eTxCategory').value;
+    const typeSel = document.getElementById('eTxType');
+    if (cat === 'Transfer / CC Bill' || cat === 'Investment Outflow') {
+      typeSel.value = 'Transfer';
+    } else if (cat === 'Income') {
+      typeSel.value = 'Credit';
+    } else if (typeSel.value === 'Transfer') {
+      typeSel.value = 'Debit';
+    }
+  }
+
+  async function submitEditTx() {
+    const btn = document.getElementById('btnSaveEditTx');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    try {
+      const payload = {
+        txId: document.getElementById('eTxId').value,
+        category: document.getElementById('eTxCategory').value,
+        txType: document.getElementById('eTxType').value,
+        note: document.getElementById('eTxNote').value.trim(),
+        createRule: document.getElementById('eTxCreateRule').checked,
+        rulePattern: document.getElementById('eTxRulePattern').value.trim(),
+        applyToMatching: document.getElementById('eTxApplyMatching').checked
+      };
+      const state = await callServer('apiReclassifyTransaction', payload, document.getElementById('monthSelector').value);
+      hideAllModals();
+      renderState(state);
+      const r = state.actionResult || {};
+      showToast(`Updated ${r.updatedCount || 1} transaction(s).`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Update Classification';
+    }
+  }
+
+  function openGoalModal(goal) {
+    document.getElementById('goalModalTitle').textContent = goal ? 'Edit Goal' : 'Add Financial Goal';
+    document.getElementById('gId').value = goal ? goal.GoalId : '';
+    document.getElementById('gName').value = goal ? goal.GoalName : '';
+    document.getElementById('gTarget').value = goal ? goal.TargetAmount : '';
+    document.getElementById('gDate').value = goal ? goal.TargetDate : '';
+    document.getElementById('gPriority').value = goal ? goal.Priority : 'Medium';
+    showModal('goalModal');
+  }
+
+  function editGoal(goalId) {
+    const g = appState.investments.goals.find(x => x.GoalId === goalId);
+    if (g) openGoalModal(g);
+  }
+
+  async function submitGoal() {
+    const payload = {
+      GoalId: document.getElementById('gId').value,
+      GoalName: document.getElementById('gName').value,
+      TargetAmount: document.getElementById('gTarget').value,
+      TargetDate: document.getElementById('gDate').value,
+      Priority: document.getElementById('gPriority').value
+    };
+    const state = await callServer('apiSaveGoal', payload, document.getElementById('monthSelector').value);
+    hideAllModals();
+    renderState(state);
+    showToast('Goal saved.');
+  }
+
+  async function deleteGoal(goalId) {
+    const state = await callServer('apiDeleteGoal', goalId, document.getElementById('monthSelector').value);
+    renderState(state);
+    showToast('Goal removed.');
+  }
+
+  function onHoldingClassChange() {
+    const cls = document.getElementById('hAssetClass').value;
+    if (appState && appState.assetClassLiquidity[cls]) {
+      document.getElementById('hLiquidity').value = appState.assetClassLiquidity[cls];
+    }
+  }
+
+  function openHoldingModal(h) {
+    document.getElementById('holdingModalTitle').textContent = h ? 'Edit Holding' : 'Add Saving / Investment';
+    document.getElementById('hId').value = h ? h.HoldingId : '';
+    document.getElementById('hName').value = h ? h.Name : '';
+    document.getElementById('hAssetClass').value = h ? h.AssetClass : 'Equity Mutual Fund';
+    document.getElementById('hLiquidity').value = h ? h.Liquidity : 'Liquid';
+    document.getElementById('hDataSource').value = h ? h.DataSource : 'amfi';
+    document.getElementById('hCode').value = h ? h.TickerOrSchemeCode : '';
+    document.getElementById('hGoal').value = h ? (h.GoalName || '') : '';
+    document.getElementById('hUnits').value = h ? h.Units : '';
+    document.getElementById('hAvgCost').value = h ? h.AvgCostPerUnit : '';
+    document.getElementById('hInvested').value = h ? h.InvestedAmount : '';
+    document.getElementById('hCurrentVal').value = h ? h.CurrentValue : '';
+    document.getElementById('hPurchaseDate').value = h ? h.PurchaseDate : '';
+    document.getElementById('hBenchmark').value = h ? (h.BenchmarkCode || '') : '';
+    document.getElementById('hNotes').value = h ? (h.Notes || '') : '';
+    showModal('holdingModal');
+  }
+
+  function editHolding(id) {
+    const h = appState.investments.holdings.find(x => x.HoldingId === id);
+    if (h) openHoldingModal(h);
+  }
+
+  async function submitHolding() {
+    const payload = {
+      HoldingId: document.getElementById('hId').value,
+      Name: document.getElementById('hName').value,
+      AssetClass: document.getElementById('hAssetClass').value,
+      Liquidity: document.getElementById('hLiquidity').value,
+      DataSource: document.getElementById('hDataSource').value,
+      TickerOrSchemeCode: document.getElementById('hCode').value,
+      GoalName: document.getElementById('hGoal').value,
+      Units: document.getElementById('hUnits').value,
+      AvgCostPerUnit: document.getElementById('hAvgCost').value,
+      InvestedAmount: document.getElementById('hInvested').value,
+      CurrentValue: document.getElementById('hCurrentVal').value,
+      PurchaseDate: document.getElementById('hPurchaseDate').value,
+      BenchmarkCode: document.getElementById('hBenchmark').value,
+      Notes: document.getElementById('hNotes').value
+    };
+    const state = await callServer('apiSaveHolding', payload, document.getElementById('monthSelector').value);
+    hideAllModals();
+    renderState(state);
+    showToast('Holding saved.');
+  }
+
+  async function deleteHolding(id) {
+    const state = await callServer('apiDeleteHolding', id, document.getElementById('monthSelector').value);
+    renderState(state);
+    showToast('Holding removed.');
+  }
+
+  function openMfSearchModal(target) {
+    mfSearchTarget = target;
+    document.getElementById('mfQueryInput').value = '';
+    document.getElementById('mfResultsList').innerHTML = '';
+    document.getElementById('modalBackdrop').classList.remove('hidden');
+    document.getElementById('mfSearchModal').classList.remove('hidden');
+  }
+
+  function hideMfSearchModal() {
+    document.getElementById('mfSearchModal').classList.add('hidden');
+    if (mfSearchTarget === 'cmp') {
+      document.getElementById('modalBackdrop').classList.add('hidden');
+    }
+  }
+
+  async function runMfSearch() {
+    const q = document.getElementById('mfQueryInput').value.trim();
+    const list = document.getElementById('mfResultsList');
+    list.innerHTML = '<div class="muted">Searching AMFI...</div>';
+    const items = await callServer('apiSearchMutualFunds', q);
+    if (!items.length) {
+      list.innerHTML = '<div class="muted">No matching funds found.</div>';
+      return;
+    }
+    list.innerHTML = items.map(it => `
+      <div class="mf-item" onclick="selectMf('${esc(it.schemeCode)}', '${esc(it.schemeName)}')">
+        <strong>${esc(it.schemeName)}</strong>
+        <div class="muted">AMFI Scheme Code: ${esc(it.schemeCode)}</div>
+      </div>
+    `).join('');
+  }
+
+  function selectMf(code, name) {
+    if (mfSearchTarget === 'holding') {
+      document.getElementById('hCode').value = code;
+      document.getElementById('hDataSource').value = 'amfi';
+      if (!document.getElementById('hName').value) document.getElementById('hName').value = name;
+      hideMfSearchModal();
+    } else {
+      document.getElementById('cmpAssetSource').value = 'amfi';
+      document.getElementById('cmpAssetCode').value = code;
+      hideAllModals();
+    }
+  }
+
+  function openSettingsModal() {
+    if (!appState) return;
+    const s = appState.settings;
+    document.getElementById('sBotToken').value = '';
+    document.getElementById('sBotToken').placeholder = s.hasTelegramToken ? 'Configured (leave blank to keep)' : 'Paste @BotFather token';
+    document.getElementById('sChatId').value = s.TELEGRAM_CHAT_ID || '';
+    document.getElementById('sWebAppUrl').value = s.WEB_APP_URL || '';
+    document.getElementById('sOneTapUrl').value = s.ONE_TAP_URL || '';
+    document.getElementById('sLiabilities').value = s.LIABILITIES_AMOUNT || '0';
+    document.getElementById('sDefaultBenchmark').value = s.DEFAULT_BENCHMARK_ID || 'NIFTY50';
+    document.getElementById('sGmailQuery').value = s.GMAIL_SEARCH_QUERY || '';
+    document.getElementById('sLookback').value = s.INITIAL_LOOKBACK_DAYS || '30';
+    document.getElementById('sNotifyZero').checked = String(s.NOTIFY_WHEN_ZERO).toLowerCase() === 'true';
+    showModal('settingsModal');
+  }
+
+  async function submitSettings() {
+    const patch = {
+      TELEGRAM_CHAT_ID: document.getElementById('sChatId').value.trim(),
+      WEB_APP_URL: document.getElementById('sWebAppUrl').value.trim(),
+      LIABILITIES_AMOUNT: document.getElementById('sLiabilities').value,
+      DEFAULT_BENCHMARK_ID: document.getElementById('sDefaultBenchmark').value,
+      GMAIL_SEARCH_QUERY: document.getElementById('sGmailQuery').value.trim(),
+      INITIAL_LOOKBACK_DAYS: document.getElementById('sLookback').value,
+      NOTIFY_WHEN_ZERO: document.getElementById('sNotifyZero').checked ? 'true' : 'false'
+    };
+    const tok = document.getElementById('sBotToken').value.trim();
+    if (tok) patch.TELEGRAM_BOT_TOKEN = tok;
+
+    const state = await callServer('apiSaveSettings', patch, document.getElementById('monthSelector').value);
+    hideAllModals();
+    renderState(state);
+    showToast('Settings saved.');
+  }
+
+  async function testTelegram() {
+    const patch = {
+      TELEGRAM_CHAT_ID: document.getElementById('sChatId').value.trim(),
+      WEB_APP_URL: document.getElementById('sWebAppUrl').value.trim()
+    };
+    const tok = document.getElementById('sBotToken').value.trim();
+    if (tok) patch.TELEGRAM_BOT_TOKEN = tok;
+    await callServer('apiSaveSettings', patch, document.getElementById('monthSelector').value);
+    const res = await callServer('apiTestTelegram');
+    showToast(res && res.ok ? 'Telegram test message sent!' : ('Failed: ' + (res ? res.error : 'Unknown error')));
+  }
+
+  async function copyOneTapUrl() {
+    const input = document.getElementById('sOneTapUrl');
+    const url = input.value.trim();
+    if (!url) {
+      showToast('Save Deployed Web App URL first.');
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        input.select();
+        document.execCommand('copy');
+      }
+      showToast('1-Tap Phone URL copied!');
+    } catch (err) {
+      input.select();
+      showToast('Select and copy the URL from the box.');
+    }
+  }
+
+  async function rotateAccessKey() {
+    const res = await callServer('apiRotateAccessKey');
+    currentAccessKey = res.accessKey;
+    document.body.dataset.accessKey = res.accessKey;
+    document.getElementById('sOneTapUrl').value = res.oneTapUrl || '';
+    if (appState && appState.settings) {
+      appState.settings.ONE_TAP_URL = res.oneTapUrl || '';
+    }
+    showToast('Rotated 1-Tap Access Key. Bookmark the updated URL!');
+  }
+
+  function openCsvImportModal() {
+    document.getElementById('csvFileInput').value = '';
+    document.getElementById('csvTextArea').value = '';
+    document.getElementById('csvInstSelect').value = '';
+    document.getElementById('csvLast4').value = '';
+    document.getElementById('csvOnlyCurMonth').checked = true;
+    document.getElementById('csvUpdateBalance').checked = false;
+    document.getElementById('csvErrorBox').classList.add('hidden');
+    document.getElementById('csvErrorBox').textContent = '';
+    document.getElementById('csvPreviewWrap').classList.add('hidden');
+    showModal('csvImportModal');
+  }
+
+  function showCsvError_(msg) {
+    const box = document.getElementById('csvErrorBox');
+    if (msg) {
+      box.textContent = msg;
+      box.classList.remove('hidden');
+    } else {
+      box.textContent = '';
+      box.classList.add('hidden');
+    }
+  }
+
+  function onCsvFileSelected(input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      document.getElementById('csvTextArea').value = String(reader.result || '');
+      previewCsvImport();
+    };
+    reader.readAsText(file);
+  }
+
+  function getCsvImportOptions_() {
+    const instVal = document.getElementById('csvInstSelect').value;
+    const map = {
+      AXIS: 'Axis Bank',
+      HDFC: 'HDFC Bank',
+      ICICI: 'ICICI Bank',
+      SBI: 'SBI',
+      KOTAK: 'Kotak Mahindra Bank'
+    };
+    return {
+      institutionCode: instVal || '',
+      institution: map[instVal] || instVal || '',
+      last4: document.getElementById('csvLast4').value.trim(),
+      onlyCurrentMonthPending: document.getElementById('csvOnlyCurMonth').checked,
+      updateAccountBalance: document.getElementById('csvUpdateBalance').checked
+    };
+  }
+
+  async function previewCsvImport() {
+    showCsvError_('');
+    const csvText = document.getElementById('csvTextArea').value;
+    if (!csvText.trim()) {
+      showCsvError_('Select a CSV file or paste CSV content first.');
+      return;
+    }
+    try {
+      const res = await callServer('apiPreviewStatementCsv', {
+        csvText,
+        options: getCsvImportOptions_()
+      });
+
+      if (!document.getElementById('csvLast4').value.trim() && res.detectedLast4 && res.detectedLast4 !== 'XXXX') {
+        document.getElementById('csvLast4').value = res.detectedLast4;
+      }
+
+      document.getElementById('csvPreviewWrap').classList.remove('hidden');
+      document.getElementById('csvPreviewSummary').innerHTML = `
+        <strong>${esc(res.accountKey)}</strong>: Parsed <strong>${res.totalParsed}</strong> rows (${res.debitCount} debits, ${res.creditCount} credits, ${res.transferCount} transfers) •
+        New to import: <strong>${res.toImportCount}</strong>
+        (${res.autoCategorizedCount} auto-categorized, ${res.pendingCount} pending) •
+        Duplicates skipped: <strong>${res.skippedDuplicates}</strong>
+        ${res.columnsSwappedCorrected ? '<br><span class="text-green">Auto-corrected swapped DR/CR columns using Balance column.</span>' : ''}
+      `;
+      document.getElementById('csvPreviewTable').innerHTML = res.sampleRows.length
+        ? `<table><thead><tr><th>Date</th><th>Merchant</th><th>Type</th><th>Category</th><th>Amount</th></tr></thead><tbody>` +
+          res.sampleRows.map(r => `<tr><td>${esc(String(r.TxDate).slice(0, 10))}</td><td>${esc(r.Merchant)}</td><td>${esc(r.TxType)}</td><td>${esc(r.Category)}</td><td>${inr(r.Amount)}</td></tr>`).join('') +
+          `</tbody></table>`
+        : '<p class="muted">No new rows to import.</p>';
+    } catch (err) {
+      showCsvError_(err && err.message ? err.message : String(err));
+    }
+  }
+
+  async function submitCsvImport() {
+    showCsvError_('');
+    const csvText = document.getElementById('csvTextArea').value;
+    if (!csvText.trim()) {
+      showCsvError_('Select a CSV file or paste CSV content first.');
+      return;
+    }
+    const btn = document.getElementById('btnImportCsv');
+    btn.disabled = true;
+    btn.textContent = 'Importing...';
+    try {
+      const state = await callServer(
+        'apiImportStatementCsv',
+        { csvText, options: getCsvImportOptions_() },
+        document.getElementById('monthSelector').value
+      );
+      hideAllModals();
+      renderState(state);
+      const r = state.importResult || {};
+      showToast(`Imported ${r.importedCount || 0} transaction(s), skipped ${r.skippedDuplicates || 0} duplicate(s).`);
+    } catch (err) {
+      showCsvError_(err && err.message ? err.message : String(err));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Import Transactions';
+    }
+  }
+
+  function renderRulesTable() {
+    const wrap = document.getElementById('rulesTableWrap');
+    if (!appState || !wrap) return;
+    const allRules = appState.rules || [];
+    const cats = appState.categories || [];
+    const q = (document.getElementById('rulesSearchInput').value || '').trim().toLowerCase();
+    const catFilter = document.getElementById('rulesFilterCategory').value || '';
+
+    const filtered = allRules.filter(r => {
+      if (catFilter && r.Category !== catFilter) return false;
+      if (q) {
+        const hay = [r.Pattern, r.Category, r.MatchType, r.CreatedFrom].join(' ').toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      wrap.innerHTML = '<p class="muted">No matching rules found. Click "+ Add Rule" to create one.</p>';
+      return;
+    }
+
+    wrap.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>Keyword / Pattern</th>
+            <th>Match</th>
+            <th>Category</th>
+            <th>Type Override</th>
+            <th>Priority</th>
+            <th>Active</th>
+            <th>Hits</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filtered.map(r => {
+            const isActive = r.Active === true || String(r.Active).toUpperCase() === 'TRUE';
+            const mType = String(r.MatchType || 'contains').toLowerCase();
+            const txOv = String(r.TxTypeOverride || '');
+            return `
+              <tr data-rule-id="${esc(r.RuleId)}">
+                <td><input type="text" class="input rule-pattern" value="${esc(r.Pattern)}" oninput="markRuleRowDirty(this)" style="min-width:140px;" /></td>
+                <td>
+                  <select class="input rule-match" onchange="markRuleRowDirty(this)" style="min-width:95px;">
+                    <option value="contains" ${mType === 'contains' ? 'selected' : ''}>contains</option>
+                    <option value="exact" ${mType === 'exact' ? 'selected' : ''}>exact</option>
+                    <option value="regex" ${mType === 'regex' ? 'selected' : ''}>regex</option>
+                  </select>
+                </td>
+                <td>
+                  <select class="input rule-category" onchange="markRuleRowDirty(this)" style="min-width:150px;">
+                    ${cats.map(c => `<option value="${esc(c)}" ${c === r.Category ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                  </select>
+                </td>
+                <td>
+                  <select class="input rule-type" onchange="markRuleRowDirty(this)" style="min-width:105px;">
+                    <option value="" ${txOv === '' ? 'selected' : ''}>Default</option>
+                    <option value="Debit" ${txOv === 'Debit' ? 'selected' : ''}>Debit</option>
+                    <option value="Transfer" ${txOv === 'Transfer' ? 'selected' : ''}>Transfer</option>
+                    <option value="Credit" ${txOv === 'Credit' ? 'selected' : ''}>Credit</option>
+                  </select>
+                </td>
+                <td><input type="number" class="input rule-priority" value="${Number(r.Priority) || 90}" oninput="markRuleRowDirty(this)" style="width:72px;" /></td>
+                <td style="text-align:center;"><input type="checkbox" class="rule-active" ${isActive ? 'checked' : ''} onchange="markRuleRowDirty(this)" /></td>
+                <td>${Number(r.HitCount) || 0}</td>
+                <td>
+                  <div class="inline-controls" style="flex-wrap:nowrap;">
+                    <button type="button" class="btn btn-primary btn-sm rule-save-btn" onclick="saveRuleRow('${esc(r.RuleId)}')" disabled>Save</button>
+                    <button type="button" class="btn btn-danger btn-sm" onclick="deleteRuleRow('${esc(r.RuleId)}')">Delete</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function markRuleRowDirty(el) {
+    const tr = el.closest('tr');
+    if (!tr) return;
+    const btn = tr.querySelector('.rule-save-btn');
+    if (btn) btn.disabled = false;
+  }
+
+  async function saveRuleRow(ruleId) {
+    const tr = document.querySelector(`tr[data-rule-id="${ruleId}"]`);
+    if (!tr) return;
+    const btn = tr.querySelector('.rule-save-btn');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    try {
+      const payload = {
+        RuleId: ruleId,
+        Pattern: tr.querySelector('.rule-pattern').value.trim(),
+        MatchType: tr.querySelector('.rule-match').value,
+        Category: tr.querySelector('.rule-category').value,
+        TxTypeOverride: tr.querySelector('.rule-type').value,
+        Priority: Number(tr.querySelector('.rule-priority').value) || 90,
+        Active: tr.querySelector('.rule-active').checked
+      };
+      const state = await callServer('apiSaveCategoryRule', payload, document.getElementById('monthSelector').value);
+      renderState(state);
+      showToast('Rule updated.');
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Save';
+    }
+  }
+
+  async function deleteRuleRow(ruleId) {
+    const state = await callServer('apiDeleteCategoryRule', ruleId, document.getElementById('monthSelector').value);
+    renderState(state);
+    showToast('Rule deleted.');
+  }
+
+  async function applyRulesToPending() {
+    const btn = document.getElementById('btnApplyRulesPending');
+    btn.disabled = true;
+    btn.textContent = 'Applying...';
+    try {
+      const state = await callServer('apiApplyRulesToPending', document.getElementById('monthSelector').value);
+      renderState(state);
+      const count = state.actionResult ? state.actionResult.updatedCount : 0;
+      showToast(`Auto-categorized ${count} pending transaction(s) using active rules.`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Apply Rules to Pending';
+    }
+  }
+
+  function openRuleModal() {
+    document.getElementById('nrPattern').value = '';
+    document.getElementById('nrMatchType').value = 'contains';
+    document.getElementById('nrTypeOverride').value = '';
+    document.getElementById('nrPriority').value = '95';
+    document.getElementById('btnSaveNewRule').disabled = true;
+    showModal('ruleModal');
+  }
+
+  function onNewRuleInput() {
+    const val = document.getElementById('nrPattern').value.trim();
+    document.getElementById('btnSaveNewRule').disabled = val.length === 0;
+  }
+
+  async function submitNewRule() {
+    const btn = document.getElementById('btnSaveNewRule');
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    try {
+      const payload = {
+        Pattern: document.getElementById('nrPattern').value.trim(),
+        MatchType: document.getElementById('nrMatchType').value,
+        Category: document.getElementById('nrCategory').value,
+        TxTypeOverride: document.getElementById('nrTypeOverride').value,
+        Priority: Number(document.getElementById('nrPriority').value) || 95,
+        Active: true
+      };
+      const state = await callServer('apiSaveCategoryRule', payload, document.getElementById('monthSelector').value);
+      hideAllModals();
+      renderState(state);
+      showToast('Rule added.');
+    } finally {
+      btn.textContent = 'Save Rule';
+    }
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    const initial = document.body.dataset.initialPage || 'overview';
+    if (['overview', 'categorize', 'rules', 'investments', 'benchmark'].includes(initial)) {
+      switchTab(initial);
+    }
+    loadState();
+  });
+</script>

@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Finance Tracker</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <?!= include('ui/Styles'); ?>
+</head>
+<body data-initial-page="<?= initialPage ?>" data-access-key="<?= accessKey ?>">
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-logo">₹</div>
+        <div>
+          <h1>Finance Tracker <span class="muted" style="font-size:0.72rem;font-weight:500;">v2.2</span></h1>
+          <p class="subtitle" id="lastSyncLabel">Syncing...</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="btn btn-secondary" onclick="syncGmail()" id="btnSync">Sync Gmail</button>
+        <button class="btn btn-ghost" onclick="openSettingsModal()">Settings</button>
+      </div>
+    </header>
+
+    <nav class="nav-tabs" id="navTabs">
+      <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">Spending &amp; Balance</button>
+      <button class="tab-btn" data-tab="categorize" onclick="switchTab('categorize')">
+        Categorize <span class="badge-pill hidden" id="pendingBadge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="rules" onclick="switchTab('rules')">Rules</button>
+      <button class="tab-btn" data-tab="investments" onclick="switchTab('investments')">Investments &amp; Goals</button>
+      <button class="tab-btn" data-tab="benchmark" onclick="switchTab('benchmark')">Benchmark Compare</button>
+    </nav>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: SPENDING & CURRENT BALANCE -->
+    <section id="tab-overview" class="tab-panel active">
+      <div id="pendingAlertBanner" class="alert-banner hidden">
+        <div>
+          <strong id="pendingAlertText">Uncategorized spendings waiting</strong>
+          <div class="muted">Categorize once and you won't be asked again.</div>
+        </div>
+        <button class="btn btn-primary btn-sm" onclick="switchTab('categorize')">Categorize Now</button>
+      </div>
+
+      <div class="section-header">
+        <h2>Latest Bank Balances (From Email Alerts)</h2>
+        <div class="pill-total" id="totalCashPill">Cash: ₹0</div>
+      </div>
+      <div id="accountsGrid" class="accounts-grid"></div>
+
+      <div class="section-header" style="margin-top: 24px;">
+        <h2>Monthly Spendings</h2>
+        <div class="inline-controls">
+          <select id="monthSelector" class="input" onchange="onMonthChange()"></select>
+          <button class="btn btn-secondary btn-sm" onclick="openCsvImportModal()">Import CSV</button>
+          <button class="btn btn-primary btn-sm" onclick="openManualTxModal()">+ Add Spend</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Total Month Spend</span>
+          <strong class="kpi-value" id="kpiTotalSpent">₹0.00</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Monthly Income / Credits</span>
+          <strong class="kpi-value text-green" id="kpiTotalIncome">₹0.00</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Transfers / CC Bills</span>
+          <strong class="kpi-value muted" id="kpiTotalTransfers">₹0.00</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Pending Categorization</span>
+          <strong class="kpi-value text-amber" id="kpiPendingCount">0</strong>
+        </div>
+      </div>
+
+      <div class="two-col-grid">
+        <div class="card">
+          <h3>Category Breakdown</h3>
+          <div class="chart-wrap">
+            <canvas id="spendingChart"></canvas>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Category-wise Spend</h3>
+          <div id="categoryTableWrap" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 16px;">
+        <div class="card-header-row wrap-row">
+          <h3 style="margin:0;">Transactions (<span id="txMonthLabel"></span>)</h3>
+          <div class="inline-controls">
+            <input id="txSearchInput" type="text" class="input" placeholder="Search merchant or note..." oninput="renderTransactionsTable()" />
+            <select id="txFilterCategory" class="input" onchange="renderTransactionsTable()"></select>
+          </div>
+        </div>
+        <div id="recentTxTableWrap" class="table-wrap" style="max-height:460px;overflow:auto;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: CATEGORIZE PENDING -->
+    <section id="tab-categorize" class="tab-panel">
+      <div class="section-header">
+        <div>
+          <h2>Categorize Unclear Spendings</h2>
+          <p class="muted">Specify categories manually on phone or desktop. Saved items will never be asked again.</p>
+        </div>
+        <button class="btn btn-primary" onclick="saveAllPending()" id="btnSaveAllPending">Save All Selected</button>
+      </div>
+      <div id="pendingList" class="pending-list"></div>
+    </section>
+
+    <!-- TAB 3: CATEGORY RULES -->
+    <section id="tab-rules" class="tab-panel">
+      <div class="section-header wrap-row">
+        <div>
+          <h2>Category Rules</h2>
+          <p class="muted">View, edit, or delete automatic merchant rules. Changes are only saved when you click Save after modifying a rule.</p>
+        </div>
+        <div class="inline-controls">
+          <input id="rulesSearchInput" type="text" class="input" placeholder="Search keyword..." oninput="renderRulesTable()" />
+          <select id="rulesFilterCategory" class="input" onchange="renderRulesTable()"></select>
+          <button class="btn btn-secondary btn-sm" onclick="applyRulesToPending()" id="btnApplyRulesPending">Apply Rules to Pending</button>
+          <button class="btn btn-primary btn-sm" onclick="openRuleModal()">+ Add Rule</button>
+        </div>
+      </div>
+      <div class="card">
+        <div id="rulesTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: INVESTMENTS & GOALS -->
+    <section id="tab-investments" class="tab-panel">
+      <div class="kpi-grid">
+        <div class="kpi-card hero-card">
+          <span class="kpi-label">Total Net Worth</span>
+          <strong class="kpi-value" id="kpiNetWorth">₹0.00</strong>
+          <span class="kpi-sub" id="kpiNetWorthSub">Cash + Investments − Liabilities</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Liquid Assets</span>
+          <strong class="kpi-value text-green" id="kpiLiquid">₹0.00</strong>
+          <span class="kpi-sub" id="kpiLiquidPct">0% of gross</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Non-Liquid Assets</span>
+          <strong class="kpi-value" id="kpiNonLiquid">₹0.00</strong>
+          <span class="kpi-sub" id="kpiNonLiquidPct">0% of gross</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Liabilities</span>
+          <strong class="kpi-value text-red" id="kpiLiabilities">₹0.00</strong>
+        </div>
+      </div>
+
+      <div class="two-col-grid">
+        <div class="card">
+          <h3>Liquid vs Non-Liquid Allocation</h3>
+          <div class="chart-wrap">
+            <canvas id="liquidityChart"></canvas>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header-row">
+            <h3>Financial Goals</h3>
+            <button class="btn btn-primary btn-sm" onclick="openGoalModal()">+ Add Goal</button>
+          </div>
+          <div id="goalsList" class="goals-list"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 16px;">
+        <div class="card-header-row wrap-row">
+          <div>
+            <h3>Savings &amp; Investments</h3>
+            <p class="muted">Mutual Funds &amp; Shares are shaded <span class="legend-green">Green</span> when beating/matching the selected benchmark, or <span class="legend-red">Red</span> when underperforming.</p>
+          </div>
+          <div class="inline-controls">
+            <select id="holdingsBenchmarkSelect" class="input"></select>
+            <input id="holdingsCustomBenchmark" class="input hidden" placeholder="Ticker or AMFI code" />
+            <select id="holdingsRangeSelect" class="input">
+              <option value="1m">1M</option>
+              <option value="3m">3M</option>
+              <option value="6m">6M</option>
+              <option value="1y" selected>1Y</option>
+              <option value="3y">3Y</option>
+              <option value="5y">5Y</option>
+              <option value="since_buy">Since Buy</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" onclick="evaluateHoldingsBenchmark()" id="btnEvalHoldings">Compare &amp; Highlight</button>
+            <button class="btn btn-primary btn-sm" onclick="openHoldingModal()">+ Add Holding</button>
+          </div>
+        </div>
+        <div id="holdingsList" class="holdings-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: BENCHMARK COMPARE -->
+    <section id="tab-benchmark" class="tab-panel">
+      <div class="card">
+        <h3>Compare Mutual Fund or Share vs Benchmark</h3>
+        <div class="form-grid">
+          <div>
+            <label>Select Holding (or Custom Asset)</label>
+            <select id="cmpHoldingSelect" class="input" onchange="onCmpHoldingSelectChange()"></select>
+          </div>
+          <div>
+            <label>Asset Source</label>
+            <select id="cmpAssetSource" class="input">
+              <option value="amfi">Indian Mutual Fund (AMFI)</option>
+              <option value="yahoo">Indian Share (Yahoo NSE/BSE)</option>
+            </select>
+          </div>
+          <div>
+            <label>Scheme Code / Ticker</label>
+            <div class="inline-controls">
+              <input id="cmpAssetCode" class="input" placeholder="e.g. 120503 or RELIANCE.NS" />
+              <button class="btn btn-ghost btn-sm" type="button" onclick="openMfSearchModal('cmp')">Find MF</button>
+            </div>
+          </div>
+          <div>
+            <label>Manual Benchmark</label>
+            <select id="cmpBenchmarkSelect" class="input" onchange="onCmpBenchmarkChange()"></select>
+            <input id="cmpCustomBenchmark" class="input hidden" style="margin-top:6px;" placeholder="e.g. ^NSEI, 120716, fixed:8.5" />
+          </div>
+          <div>
+            <label>Timeframe</label>
+            <select id="cmpRange" class="input">
+              <option value="1m">1 Month</option>
+              <option value="3m">3 Months</option>
+              <option value="6m">6 Months</option>
+              <option value="1y" selected>1 Year</option>
+              <option value="3y">3 Years</option>
+              <option value="5y">5 Years</option>
+              <option value="since_buy">Since Purchase</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+          <div>
+            <label>Invested Amount (₹ Optional)</label>
+            <input id="cmpInvested" type="number" class="input" placeholder="100000" />
+          </div>
+        </div>
+        <div style="margin-top: 12px;">
+          <button class="btn btn-primary" onclick="runBenchmarkComparison()" id="btnRunCompare">Run Benchmark Comparison</button>
+        </div>
+      </div>
+
+      <div id="cmpResultWrap" class="hidden" style="margin-top: 16px;">
+        <div id="cmpVerdictBanner" class="verdict-banner"></div>
+        <div class="kpi-grid" style="margin-top: 12px;">
+          <div class="kpi-card">
+            <span class="kpi-label" id="cmpAssetReturnLabel">Asset Return</span>
+            <strong class="kpi-value" id="cmpAssetReturn">0%</strong>
+            <span class="kpi-sub" id="cmpAssetCagr"></span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" id="cmpBenchReturnLabel">Benchmark Return</span>
+            <strong class="kpi-value" id="cmpBenchReturn">0%</strong>
+            <span class="kpi-sub" id="cmpBenchCagr"></span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Alpha (Outperformance)</span>
+            <strong class="kpi-value" id="cmpAlpha">0%</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">If Invested in Benchmark</span>
+            <strong class="kpi-value" id="cmpBenchValue">—</strong>
+          </div>
+        </div>
+        <div class="card" style="margin-top: 12px;">
+          <h3>Normalized Growth (Base 100)</h3>
+          <div class="chart-wrap-tall">
+            <canvas id="benchmarkChart"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- MODALS -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" onclick="closeModals(event)">
+    <!-- Manual Transaction Modal -->
+    <div id="manualTxModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3>Add Manual Spending / Income</h3>
+      <div class="form-stack">
+        <label>Date <input id="mTxDate" type="date" class="input" /></label>
+        <label>Amount (₹) <input id="mTxAmount" type="number" step="0.01" class="input" /></label>
+        <label>Merchant / Description <input id="mTxMerchant" type="text" class="input" placeholder="e.g. Local Bakery" /></label>
+        <label>Category <select id="mTxCategory" class="input"></select></label>
+        <label>Type
+          <select id="mTxType" class="input">
+            <option value="Debit">Debit (Spending)</option>
+            <option value="Credit">Credit (Income)</option>
+            <option value="Transfer">Transfer</option>
+          </select>
+        </label>
+        <label>Note <input id="mTxNote" type="text" class="input" /></label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" onclick="submitManualTx()">Save</button>
+      </div>
+    </div>
+
+    <!-- Edit / Reclassify Transaction Modal -->
+    <div id="editTxModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3>Edit / Reclassify Transaction</h3>
+      <input type="hidden" id="eTxId" />
+      <div id="eTxInfo" class="muted" style="margin-bottom:10px;background:#f8fafc;padding:8px 10px;border-radius:8px;"></div>
+      <div class="form-stack">
+        <label>Category <select id="eTxCategory" class="input" onchange="onEditTxCategoryChange()"></select></label>
+        <label>Transaction Type
+          <select id="eTxType" class="input">
+            <option value="Debit">Debit (Counts in Monthly Spending)</option>
+            <option value="Transfer">Transfer (Excluded from Monthly Spending)</option>
+            <option value="Credit">Credit (Income / Refund)</option>
+          </select>
+        </label>
+        <label>Note <input id="eTxNote" type="text" class="input" /></label>
+        <label class="checkbox-row">
+          <input id="eTxCreateRule" type="checkbox" /> Save / update rule for future transactions from this merchant
+        </label>
+        <label>Rule Keyword <input id="eTxRulePattern" type="text" class="input" placeholder="e.g. CRED Club" /></label>
+        <label class="checkbox-row">
+          <input id="eTxApplyMatching" type="checkbox" /> Also fix all other existing transactions matching this keyword
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" id="btnSaveEditTx" onclick="submitEditTx()">Update Classification</button>
+      </div>
+    </div>
+
+    <!-- Add Rule Modal -->
+    <div id="ruleModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3>Add Category Rule</h3>
+      <div class="form-stack">
+        <label>Keyword / Pattern <input id="nrPattern" type="text" class="input" placeholder="e.g. CRED Club or swiggy" oninput="onNewRuleInput()" /></label>
+        <label>Match Type
+          <select id="nrMatchType" class="input">
+            <option value="contains" selected>Contains</option>
+            <option value="exact">Exact Merchant</option>
+            <option value="regex">Regex</option>
+          </select>
+        </label>
+        <label>Category <select id="nrCategory" class="input"></select></label>
+        <label>Transaction Type Override
+          <select id="nrTypeOverride" class="input">
+            <option value="">Keep Transaction Type (Default)</option>
+            <option value="Debit">Force Debit</option>
+            <option value="Transfer">Force Transfer (Exclude from Spending)</option>
+            <option value="Credit">Force Credit</option>
+          </select>
+        </label>
+        <label>Priority (higher runs first) <input id="nrPriority" type="number" class="input" value="95" /></label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" id="btnSaveNewRule" onclick="submitNewRule()" disabled>Save Rule</button>
+      </div>
+    </div>
+
+    <!-- Goal Modal -->
+    <div id="goalModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3 id="goalModalTitle">Add Financial Goal</h3>
+      <input type="hidden" id="gId" />
+      <div class="form-stack">
+        <label>Goal Name <input id="gName" type="text" class="input" placeholder="e.g. Emergency Fund" /></label>
+        <label>Target Amount (₹) <input id="gTarget" type="number" class="input" /></label>
+        <label>Target Date <input id="gDate" type="date" class="input" /></label>
+        <label>Priority
+          <select id="gPriority" class="input">
+            <option value="High">High</option>
+            <option value="Medium" selected>Medium</option>
+            <option value="Low">Low</option>
+          </select>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" onclick="submitGoal()">Save Goal</button>
+      </div>
+    </div>
+
+    <!-- Holding Modal -->
+    <div id="holdingModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3 id="holdingModalTitle">Add Saving / Investment</h3>
+      <input type="hidden" id="hId" />
+      <div class="form-stack">
+        <label>Name <input id="hName" type="text" class="input" placeholder="e.g. Parag Parikh Flexi Cap" /></label>
+        <label>Asset Class <select id="hAssetClass" class="input" onchange="onHoldingClassChange()"></select></label>
+        <label>Liquidity
+          <select id="hLiquidity" class="input">
+            <option value="Liquid">Liquid</option>
+            <option value="Non-Liquid">Non-Liquid</option>
+          </select>
+        </label>
+        <label>Data Source
+          <select id="hDataSource" class="input">
+            <option value="amfi">Indian Mutual Fund (AMFI)</option>
+            <option value="yahoo">Indian Share (NSE/BSE Yahoo)</option>
+            <option value="manual">Manual / Non-Market Asset</option>
+          </select>
+        </label>
+        <label>Scheme Code / Ticker
+          <div class="inline-controls">
+            <input id="hCode" type="text" class="input" placeholder="AMFI code or TCS.NS" />
+            <button type="button" class="btn btn-ghost btn-sm" onclick="openMfSearchModal('holding')">Find MF</button>
+          </div>
+        </label>
+        <label>Assigned Goal <select id="hGoal" class="input"></select></label>
+        <div class="two-col-mini">
+          <label>Units <input id="hUnits" type="number" step="0.0001" class="input" /></label>
+          <label>Avg Cost (₹) <input id="hAvgCost" type="number" step="0.01" class="input" /></label>
+        </div>
+        <div class="two-col-mini">
+          <label>Invested Amount (₹) <input id="hInvested" type="number" step="0.01" class="input" /></label>
+          <label>Current Value (₹) <input id="hCurrentVal" type="number" step="0.01" class="input" /></label>
+        </div>
+        <div class="two-col-mini">
+          <label>Purchase Date <input id="hPurchaseDate" type="date" class="input" /></label>
+          <label>Benchmark Override <select id="hBenchmark" class="input"></select></label>
+        </div>
+        <label>Notes <input id="hNotes" type="text" class="input" /></label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" onclick="submitHolding()">Save Holding</button>
+      </div>
+    </div>
+
+    <!-- MF Search Modal -->
+    <div id="mfSearchModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3>Search AMFI Mutual Fund</h3>
+      <div class="inline-controls">
+        <input id="mfQueryInput" type="text" class="input" placeholder="e.g. Parag Parikh, Nifty 50, SBI Small" />
+        <button class="btn btn-primary btn-sm" onclick="runMfSearch()">Search</button>
+      </div>
+      <div id="mfResultsList" class="mf-results"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideMfSearchModal()">Close</button>
+      </div>
+    </div>
+
+    <!-- CSV Statement Importer Modal -->
+    <div id="csvImportModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3>Import Bank Statement CSV</h3>
+      <div class="form-stack">
+        <label>Select CSV File <input id="csvFileInput" type="file" accept=".csv,.txt" class="input" onchange="onCsvFileSelected(this)" /></label>
+        <label>Or Paste CSV Text <textarea id="csvTextArea" rows="4" class="input" placeholder="Paste Axis / HDFC / ICICI / SBI CSV contents..."></textarea></label>
+        <div class="two-col-mini">
+          <label>Bank (Optional auto-detect)
+            <select id="csvInstSelect" class="input">
+              <option value="">Auto-detect</option>
+              <option value="AXIS">Axis Bank</option>
+              <option value="HDFC">HDFC Bank</option>
+              <option value="ICICI">ICICI Bank</option>
+              <option value="SBI">SBI</option>
+              <option value="KOTAK">Kotak Bank</option>
+            </select>
+          </label>
+          <label>Account Last 4 Digits <input id="csvLast4" type="text" maxlength="4" class="input" placeholder="Auto or e.g. 5678" /></label>
+        </div>
+        <label class="checkbox-row">
+          <input id="csvOnlyCurMonth" type="checkbox" checked /> Only queue current month unclear items for 7 PM alert (tag older unclear as Other)
+        </label>
+        <label class="checkbox-row">
+          <input id="csvUpdateBalance" type="checkbox" /> Also update account's latest balance from statement closing balance
+        </label>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="previewCsvImport()">Preview CSV Rows</button>
+        <div id="csvErrorBox" class="hidden" style="background:#fee2e2;color:#991b1b;padding:8px 10px;border-radius:8px;font-size:0.83rem;"></div>
+        <div id="csvPreviewWrap" class="hidden">
+          <div id="csvPreviewSummary" class="muted" style="margin-bottom:8px;"></div>
+          <div id="csvPreviewTable" class="table-wrap" style="max-height:180px;overflow:auto;"></div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" id="btnImportCsv" onclick="submitCsvImport()">Import Transactions</button>
+      </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3>Settings &amp; Telegram Alerts</h3>
+      <div class="form-stack">
+        <label>Telegram Bot Token <input id="sBotToken" type="password" class="input" placeholder="Leave blank to keep existing" /></label>
+        <label>Telegram Chat ID <input id="sChatId" type="text" class="input" /></label>
+        <label>Deployed Web App URL <input id="sWebAppUrl" type="url" class="input" /></label>
+        <label>1-Tap Mobile Bookmark URL (Keep Secret)
+          <div class="inline-controls">
+            <input id="sOneTapUrl" type="text" class="input" readonly />
+            <button type="button" class="btn btn-secondary btn-sm" onclick="copyOneTapUrl()">Copy</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="rotateAccessKey()">Rotate Key</button>
+          </div>
+        </label>
+        <label>Total Liabilities (₹) <input id="sLiabilities" type="number" class="input" /></label>
+        <label>Default Benchmark <select id="sDefaultBenchmark" class="input"></select></label>
+        <label>Gmail Search Query <input id="sGmailQuery" type="text" class="input" /></label>
+        <label>Initial Lookback Days <input id="sLookback" type="number" class="input" /></label>
+        <label class="checkbox-row">
+          <input id="sNotifyZero" type="checkbox" /> Notify on Telegram even when 0 pending spendings
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" onclick="testTelegram()">Test Telegram</button>
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" onclick="submitSettings()">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <?!= include('ui/AppScript'); ?>
+</body>
+</html>
