@@ -2,6 +2,7 @@
   "name": "finance-tracker",
   "version": "1.0.0",
   "description": "Personal Finance Tracker built on Google Sheets, Google Apps Script, Gmail Sync, Telegram 7 PM Reminders, and Investment Benchmark Comparison.",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "test": "node --test tests/*.test.js",
