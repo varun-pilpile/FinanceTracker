@@ -45,9 +45,12 @@
         <button class="btn btn-primary btn-sm" onclick="switchTab('categorize')">Categorize Now</button>
       </div>
 
-      <div class="section-header">
-        <h2>Latest Bank Balances (From Email Alerts)</h2>
-        <div class="pill-total" id="totalCashPill">Cash: ₹0</div>
+      <div class="section-header wrap-row">
+        <h2>Cash &amp; Bank Balances</h2>
+        <div class="inline-controls">
+          <button class="btn btn-secondary btn-sm" onclick="openAccountBalanceModal()">+ Set / Add Balance</button>
+          <div class="pill-total" id="totalCashPill">Cash Balance: ₹0</div>
+        </div>
       </div>
       <div id="accountsGrid" class="accounts-grid"></div>
 
@@ -297,15 +300,79 @@
         <label>Type
           <select id="mTxType" class="input">
             <option value="Debit">Debit (Spending)</option>
-            <option value="Credit">Credit (Income)</option>
-            <option value="Transfer">Transfer</option>
+            <option value="Credit">Credit (Income / Add)</option>
+            <option value="Transfer">Transfer (Outflow)</option>
           </select>
+        </label>
+        <label>Account / Wallet
+          <select id="mTxAccount" class="input"></select>
         </label>
         <label>Note <input id="mTxNote" type="text" class="input" /></label>
       </div>
       <div class="modal-actions">
         <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
         <button class="btn btn-primary" onclick="submitManualTx()">Save</button>
+      </div>
+    </div>
+
+    <!-- Manual Cash / Account Balance Modal -->
+    <div id="balanceModal" class="modal hidden" onclick="event.stopPropagation()">
+      <h3 id="balanceModalTitle">Set Cash / Account Balance</h3>
+      <div class="form-stack">
+        <label>Account / Wallet
+          <select id="balAccountSelect" class="input" onchange="onBalanceAccountSelectChange()"></select>
+        </label>
+        <div id="balCustomFields" class="form-stack hidden">
+          <div class="two-col-mini">
+            <label>Institution / Wallet Name <input id="balInstitution" type="text" class="input" placeholder="e.g. Axis Bank or Wallet" /></label>
+            <label>Account Key / Tag <input id="balCustomKey" type="text" class="input" placeholder="e.g. AXIS-XX5782" /></label>
+          </div>
+        </div>
+        <div id="balCreditLimitFields" class="two-col-mini hidden">
+          <label>Total Limit (₹)
+            <input id="balTotalLimit" type="number" step="0.01" min="0" class="input" placeholder="e.g. 100000" oninput="onCreditLimitInputChange('limit')" />
+          </label>
+          <label>Limit Used (₹)
+            <input id="balLimitUsed" type="number" step="0.01" min="0" class="input" placeholder="e.g. 11200" oninput="onCreditLimitInputChange('used')" />
+          </label>
+        </div>
+        <div class="two-col-mini">
+          <label>Account Type
+            <select id="balAccountType" class="input" onchange="onBalanceTypeChange()">
+              <option value="Cash">Cash</option>
+              <option value="Savings / Bank">Savings / Bank</option>
+              <option value="Credit Card">Credit Card</option>
+            </select>
+          </label>
+          <label><span id="balAmountLabel">Current Balance (₹)</span>
+            <input id="balAmount" type="number" step="0.01" min="0" class="input" placeholder="e.g. 50000" oninput="onCreditLimitInputChange('balance')" />
+          </label>
+        </div>
+        <label>Balance Tracking Mode
+          <select id="balMode" class="input">
+            <option value="Manual">Manual Balance — Auto +/- on newer transactions (ignore email Avl Bal)</option>
+            <option value="Email">Email Alert Balance — Overwrite only from email Available Balance</option>
+          </select>
+        </label>
+        <div class="two-col-mini">
+          <label>Effective From (IST)
+            <input id="balEffectiveAt" type="datetime-local" class="input" />
+          </label>
+          <label>Linked Goal
+            <select id="balLinkedGoal" class="input"></select>
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input id="balIncludeInCash" type="checkbox" checked /> Include in Cash Balance &amp; Net Worth
+        </label>
+        <p class="muted" style="margin:0;font-size:0.78rem;">
+          When non-zero in Manual mode, Credits increase and Debits/Transfers decrease this balance automatically. Enter 0 to pause auto-updates.
+        </p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-danger hidden" id="btnDeleteAccount" style="margin-right:auto;" onclick="deleteAccountBalance(document.getElementById('balAccountSelect').value, this)">Delete Account</button>
+        <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
+        <button class="btn btn-primary" id="btnSaveBalance" onclick="submitAccountBalance()">Save Balance</button>
       </div>
     </div>
 
@@ -333,6 +400,7 @@
         </label>
       </div>
       <div class="modal-actions">
+        <button type="button" class="btn btn-danger" id="btnDeleteEditTx" style="margin-right:auto;" onclick="deleteTransactionRow(document.getElementById('eTxId').value, this)">Delete Transaction</button>
         <button class="btn btn-ghost" onclick="hideAllModals()">Cancel</button>
         <button class="btn btn-primary" id="btnSaveEditTx" onclick="submitEditTx()">Update Classification</button>
       </div>

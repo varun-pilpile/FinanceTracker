@@ -75,7 +75,16 @@ function apiGetDashboardState(accessKey, monthKey) {
 
   var settings = getSettingsMap();
   var transactions = readSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS);
-  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var rawAccounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var accounts = rawAccounts.map(function(acct) {
+    if (isCreditCardAccount_(acct)) {
+      var copy = {};
+      Object.keys(acct).forEach(function(k) { copy[k] = acct[k]; });
+      copy.CreditMetrics = computeCreditCardMetrics(acct);
+      return copy;
+    }
+    return acct;
+  });
   var holdings = readSheetObjects(SHEET_NAMES.HOLDINGS, HEADERS.HOLDINGS);
   var goals = readSheetObjects(SHEET_NAMES.GOALS, HEADERS.GOALS);
   var rules = readSheetObjects(SHEET_NAMES.CATEGORY_RULES, HEADERS.CATEGORY_RULES)
@@ -125,6 +134,63 @@ function apiReclassifyTransaction(accessKey, payload, monthKey) {
   return state;
 }
 
+function apiDeleteTransaction(accessKey, txId, monthKey) {
+  requireAccessKey_(accessKey);
+  var targetId = String(txId || '').trim();
+  if (!targetId) {
+    throw new Error('Transaction ID is required.');
+  }
+
+  var transactions = readSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS);
+  var deletedTx = null;
+  var remaining = [];
+  for (var i = 0; i < transactions.length; i++) {
+    if (String(transactions[i].TxId || '').trim() === targetId) {
+      deletedTx = transactions[i];
+    } else {
+      remaining.push(transactions[i]);
+    }
+  }
+
+  if (!deletedTx) {
+    throw new Error('Transaction not found: ' + targetId);
+  }
+
+  replaceSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS, remaining);
+
+  if (deletedTx.GmailMessageId && typeof recordDeletedGmailId_ === 'function') {
+    recordDeletedGmailId_(deletedTx.GmailMessageId);
+  }
+
+  // Reverse balance change on non-zero Manual accounts if tx occurred at/after ManualAnchorAt
+  var acctKey = String(deletedTx.AccountKey || '').trim();
+  var txAmt = parseAmountNumber(deletedTx.Amount);
+  if (acctKey && txAmt > 0) {
+    var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+    for (var j = 0; j < accounts.length; j++) {
+      var acct = accounts[j];
+      if (acct.AccountKey === acctKey && isManualBalanceAccount_(acct)) {
+        var anchor = getAccountManualAnchor_(acct);
+        if (!anchor || !deletedTx.TxDate || String(deletedTx.TxDate) >= anchor) {
+          var oldSign = resolveTransactionBalanceSign_(deletedTx);
+          var reverseDelta = round2(-oldSign * txAmt);
+          if (adjustManualAccountBalance_(acct, reverseDelta, '', 'Deleted: ' + (deletedTx.Merchant || targetId)) && acct._rowNumber) {
+            updateSheetRow(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, acct._rowNumber, acct);
+            if (typeof syncGoalsCalculatedColumns_ === 'function') {
+              syncGoalsCalculatedColumns_();
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  var state = apiGetDashboardState(accessKey, monthKey);
+  state.deletedTxId = targetId;
+  return state;
+}
+
 function apiSaveCategoryRule(accessKey, ruleInput, monthKey) {
   requireAccessKey_(accessKey);
   var savedRule = saveCategoryRule(ruleInput || {});
@@ -151,15 +217,23 @@ function apiApplyRulesToPending(accessKey, monthKey) {
 
 function apiAddManualTransaction(accessKey, txInput, monthKey) {
   requireAccessKey_(accessKey);
+  txInput = txInput || {};
   var amount = parseAmountNumber(txInput.amount);
   if (!(amount > 0)) {
     throw new Error('Amount must be greater than zero.');
   }
-  var txDateObj = txInput.date ? new Date(txInput.date + 'T12:00:00+05:30') : new Date();
+  var nowObj = new Date();
+  var todayIst = formatIstDate(nowObj);
+  var rawDate = String(txInput.date || '').trim();
+  var txDateObj = (!rawDate || rawDate === todayIst)
+    ? nowObj
+    : new Date(rawDate + 'T12:00:00+05:30');
   var txDate = formatIstDateTime(txDateObj);
   var mKey = formatIstMonthKey(txDateObj);
   var cat = String(txInput.category || 'Other').trim();
   var txType = String(txInput.txType || (cat === 'Transfer / CC Bill' ? 'Transfer' : (cat === 'Income' ? 'Credit' : 'Debit')));
+  var accountKey = String(txInput.accountKey || 'CASH').trim() || 'CASH';
+  var paymentMode = txInput.paymentMode || (accountKey === 'CASH' ? 'Cash' : 'Manual');
 
   var row = {
     TxId: generateId('TX'),
@@ -167,8 +241,8 @@ function apiAddManualTransaction(accessKey, txInput, monthKey) {
     MonthKey: mKey,
     Amount: round2(amount),
     TxType: txType,
-    PaymentMode: txInput.paymentMode || 'Cash',
-    AccountKey: txInput.accountKey || 'CASH',
+    PaymentMode: paymentMode,
+    AccountKey: accountKey,
     Merchant: String(txInput.merchant || 'Manual Entry').trim(),
     Description: String(txInput.note || 'Manual entry from Web App'),
     Category: cat,
@@ -176,12 +250,147 @@ function apiAddManualTransaction(accessKey, txInput, monthKey) {
     MatchedRule: 'Manual Entry',
     Note: String(txInput.note || ''),
     GmailMessageId: '',
-    DedupSignature: buildDedupSignature(formatIstDate(txDateObj), amount, txInput.accountKey || 'CASH', txInput.merchant || 'manual'),
-    CategorizedAt: formatIstDateTime(new Date()),
+    DedupSignature: buildDedupSignature(formatIstDate(txDateObj), amount, accountKey, txInput.merchant || 'manual'),
+    CategorizedAt: formatIstDateTime(nowObj),
     NotifiedAt: ''
   };
   appendSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS, [row]);
+
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  for (var i = 0; i < accounts.length; i++) {
+    var acct = accounts[i];
+    if (acct.AccountKey === accountKey && isManualBalanceAccount_(acct)) {
+      var anchor = getAccountManualAnchor_(acct);
+      if (!anchor || txDate >= anchor) {
+        var sign = txType === 'Credit' ? 1 : -1;
+        var delta = round2(sign * row.Amount);
+        if (adjustManualAccountBalance_(acct, delta, txDate, row.Merchant) && acct._rowNumber) {
+          updateSheetRow(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, acct._rowNumber, acct);
+          if (typeof syncGoalsCalculatedColumns_ === 'function') {
+            syncGoalsCalculatedColumns_();
+          }
+        }
+      }
+      break;
+    }
+  }
+
   return apiGetDashboardState(accessKey, monthKey || mKey);
+}
+
+function apiSaveAccountBalance(accessKey, accountInput, monthKey) {
+  requireAccessKey_(accessKey);
+  accountInput = accountInput || {};
+
+  var rawKey = String(accountInput.accountKey || '').trim().toUpperCase();
+  if (!rawKey) {
+    throw new Error('Account key is required.');
+  }
+
+  var ss = getSpreadsheet();
+  ensureSheet(ss, SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var existing = null;
+  for (var i = 0; i < accounts.length; i++) {
+    if (String(accounts[i].AccountKey || '').trim().toUpperCase() === rawKey) {
+      existing = accounts[i];
+      break;
+    }
+  }
+
+  var accountKey = existing ? existing.AccountKey : rawKey;
+  var accountType = String(
+    accountInput.accountType ||
+    (existing ? existing.AccountType : (accountKey === 'CASH' ? 'Cash' : (/-CC-/i.test(accountKey) ? 'Credit Card' : 'Savings / Bank')))
+  ).trim();
+  var isCreditCard = accountType === 'Credit Card';
+
+  var parsedTotalLimit = accountInput.totalLimit !== undefined
+    ? parseOptionalBalance_(accountInput.totalLimit)
+    : (existing ? parseOptionalBalance_(existing.TotalLimit) : null);
+  if (parsedTotalLimit !== null && parsedTotalLimit < 0) {
+    throw new Error('Total limit cannot be negative.');
+  }
+  var parsedLimitUsed = parseOptionalBalance_(accountInput.limitUsed);
+  if (parsedLimitUsed !== null && parsedLimitUsed < 0) {
+    throw new Error('Limit used cannot be negative.');
+  }
+
+  var parsedBal = parseOptionalBalance_(accountInput.balance);
+  if (isCreditCard && parsedTotalLimit !== null && parsedTotalLimit > 0 && accountInput.limitUsed !== undefined && accountInput.limitUsed !== '') {
+    parsedBal = Math.max(0, round2(parsedTotalLimit - (parsedLimitUsed || 0)));
+  } else if (isCreditCard && parsedTotalLimit !== null && parsedTotalLimit > 0 && parsedBal === null) {
+    parsedBal = round2(parsedTotalLimit - (parsedLimitUsed || 0));
+  }
+
+  if (parsedBal === null) {
+    throw new Error('Enter a valid balance amount (0 or greater).');
+  }
+  if (parsedBal < 0) {
+    throw new Error('Balance cannot be negative.');
+  }
+
+  var institution = String(
+    accountInput.institution ||
+    (existing ? existing.Institution : (accountKey === 'CASH' ? 'Cash Wallet' : accountKey))
+  ).trim();
+  var includeCash = accountInput.includeInCashBalance !== undefined
+    ? (accountInput.includeInCashBalance === true || String(accountInput.includeInCashBalance).toUpperCase() === 'TRUE')
+    : (existing
+      ? (existing.IncludeInCashBalance === true || String(existing.IncludeInCashBalance).toUpperCase() === 'TRUE')
+      : !isCreditCard);
+
+  var balanceMode = String(accountInput.balanceMode || '').trim() === 'Email' ? 'Email' : 'Manual';
+  var effectiveAt = normalizeAccountTimestamp_(accountInput.effectiveAt);
+  var linkedGoal = accountInput.linkedGoal !== undefined
+    ? String(accountInput.linkedGoal || '').trim()
+    : (existing ? String(existing.LinkedGoal || '') : '');
+
+  var acctObj = {
+    AccountKey: accountKey,
+    Institution: institution,
+    AccountType: accountType,
+    IncludeInCashBalance: includeCash,
+    LatestBalance: round2(parsedBal),
+    BalanceUpdatedAt: effectiveAt,
+    BalanceSourceSubject: balanceMode === 'Manual' ? 'Manual Balance' : 'Email Balance Mode',
+    LinkedGoal: linkedGoal,
+    BalanceMode: balanceMode,
+    ManualAnchorAt: balanceMode === 'Manual' ? effectiveAt : '',
+    TotalLimit: isCreditCard && parsedTotalLimit !== null && parsedTotalLimit > 0 ? round2(parsedTotalLimit) : ''
+  };
+
+  if (existing && existing._rowNumber) {
+    updateSheetRow(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, existing._rowNumber, acctObj);
+  } else {
+    appendSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, [acctObj]);
+  }
+  if (typeof syncGoalsCalculatedColumns_ === 'function') {
+    syncGoalsCalculatedColumns_();
+  }
+
+  var state = apiGetDashboardState(accessKey, monthKey);
+  state.savedAccount = acctObj;
+  return state;
+}
+
+function apiDeleteAccount(accessKey, accountKey, monthKey) {
+  requireAccessKey_(accessKey);
+  var targetKey = String(accountKey || '').trim().toUpperCase();
+  if (!targetKey) {
+    throw new Error('Account key is required.');
+  }
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var remaining = accounts.filter(function(a) {
+    return String(a.AccountKey || '').trim().toUpperCase() !== targetKey;
+  });
+  replaceSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, remaining);
+  if (typeof syncGoalsCalculatedColumns_ === 'function') {
+    syncGoalsCalculatedColumns_();
+  }
+  var state = apiGetDashboardState(accessKey, monthKey);
+  state.deletedAccountKey = accountKey;
+  return state;
 }
 
 function apiSyncGmailNow(accessKey, monthKey) {

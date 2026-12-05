@@ -234,6 +234,7 @@ function setupFinanceTracker() {
 
   var acctSheet = ensureSheet(ss, SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
   acctSheet.getRange('E2:E200').setNumberFormat('"₹"#,##,##0.00');
+  acctSheet.getRange('K2:K200').setNumberFormat('"₹"#,##,##0.00');
 
   var rulesSheet = ensureSheet(ss, SHEET_NAMES.CATEGORY_RULES, HEADERS.CATEGORY_RULES);
   applyDropdownValidation(rulesSheet, 'C2:C500', ['contains', 'exact', 'regex']);
@@ -526,7 +527,24 @@ function syncGmailFromMenu() {
 function onEdit(e) {
   if (!e || !e.range) return;
   var sheet = e.range.getSheet();
-  if (sheet.getName() !== SHEET_NAMES.TRANSACTIONS) return;
+  var sheetName = sheet.getName();
+
+  if (sheetName === SHEET_NAMES.ACCOUNTS) {
+    var acctColMap = getColIndexMap(HEADERS.ACCOUNTS);
+    if (e.range.getColumn() === acctColMap.LatestBalance + 1 && e.range.getRow() >= 2) {
+      var rawBal = String(e.value !== undefined ? e.value : e.range.getValue()).trim();
+      var nowTs = formatIstDateTime(new Date());
+      if (rawBal !== '') {
+        sheet.getRange(e.range.getRow(), acctColMap.BalanceMode + 1).setValue('Manual');
+        sheet.getRange(e.range.getRow(), acctColMap.BalanceUpdatedAt + 1).setValue(nowTs);
+        sheet.getRange(e.range.getRow(), acctColMap.ManualAnchorAt + 1).setValue(nowTs);
+        sheet.getRange(e.range.getRow(), acctColMap.BalanceSourceSubject + 1).setValue('Manual Sheet Edit');
+      }
+    }
+    return;
+  }
+
+  if (sheetName !== SHEET_NAMES.TRANSACTIONS) return;
   var colMap = getColIndexMap(HEADERS.TRANSACTIONS);
   var categoryCol = colMap.Category + 1;
   if (e.range.getColumn() !== categoryCol || e.range.getRow() < 2) return;

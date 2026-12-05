@@ -88,6 +88,9 @@ class MockRange {
     return this;
   }
 
+  getSheet() { return this.sheet; }
+  getRow() { return this.startRow; }
+  getColumn() { return this.startCol; }
   setNumberFormat() { return this; }
   setBackground() { return this; }
   setFontColor() { return this; }

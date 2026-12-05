@@ -129,7 +129,11 @@ function applyManualCategorizations(updates) {
   var txRows = readSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS);
   var ruleRows = readSheetObjects(SHEET_NAMES.CATEGORY_RULES, HEADERS.CATEGORY_RULES);
   var txById = {};
-  txRows.forEach(function(r) { txById[r.TxId] = r; });
+  var oldSignsById = {};
+  txRows.forEach(function(r) {
+    txById[r.TxId] = r;
+    oldSignsById[r.TxId] = resolveTransactionBalanceSign_(r);
+  });
 
   var nowStr = formatIstDateTime(new Date());
   var dirtyTxMap = {};
@@ -266,6 +270,29 @@ function applyManualCategorizations(updates) {
         updateSheetRow(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS, row._rowNumber, row);
       }
     });
+  }
+
+  // Reflect TxType sign flips (e.g. Debit <-> Credit) on non-zero Manual Balance accounts
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var accountsByKey = {};
+  accounts.forEach(function(a) { accountsByKey[a.AccountKey] = a; });
+  var touchedAccounts = {};
+  dirtyList.forEach(function(row) {
+    var acct = accountsByKey[row.AccountKey];
+    if (!acct || !isManualBalanceAccount_(acct)) return;
+    var anchor = getAccountManualAnchor_(acct);
+    if (anchor && row.TxDate && String(row.TxDate) < anchor) return;
+    var oldSign = oldSignsById[row.TxId];
+    var newSign = resolveTransactionBalanceSign_(row);
+    if (oldSign === newSign) return;
+    var delta = round2((newSign - oldSign) * parseAmountNumber(row.Amount));
+    if (adjustManualAccountBalance_(acct, delta, row.TxDate, row.Merchant || row.TxId)) {
+      touchedAccounts[row.AccountKey] = true;
+    }
+  });
+  persistTouchedAccounts_(accountsByKey, touchedAccounts);
+  if (Object.keys(touchedAccounts).length > 0 && typeof syncGoalsCalculatedColumns_ === 'function') {
+    syncGoalsCalculatedColumns_();
   }
 
   return {

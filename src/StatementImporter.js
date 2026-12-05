@@ -191,48 +191,7 @@ function detectPreambleMetadata_(rows, headerRowIndex) {
 }
 
 function cleanStatementNarration_(rawDesc, txType) {
-  var desc = String(rawDesc || '').trim();
-  if (!desc) return txType === 'Transfer' ? 'Credit Card / Self Transfer' : 'Bank Transaction';
-
-  // UPI/P2M/630585899771/Merchant/Bank or UPI/DR/123456/vpa/Bank
-  var upiMatch = /^UPI\/(?:P2[MP]|P2A|DR|CR)\/(?:\d+\/)?([^\/]+)/i.exec(desc);
-  if (upiMatch && upiMatch[1]) {
-    var candidate = upiMatch[1].trim();
-    if (candidate && !/^\d+$/.test(candidate)) {
-      return candidate.replace(/\s+/g, ' ');
-    }
-  }
-  // UPI/123456/MERCHANT
-  var upiNumMatch = /^UPI\/\d+\/([^\/]+)/i.exec(desc);
-  if (upiNumMatch && upiNumMatch[1]) {
-    return upiNumMatch[1].trim().replace(/\s+/g, ' ');
-  }
-  // POS 4111XXXXXXXX1234 AMAZON PAY INDIA
-  var posMatch = /^POS\s+[0-9X*]+\s+(.+)/i.exec(desc);
-  if (posMatch && posMatch[1]) {
-    return posMatch[1].trim().slice(0, 50);
-  }
-  // ACH-DR-Sample Life Insura-POL000000012345-U
-  var achMatch = /^ACH[-\/](?:DR|CR)[-\/]([^-\/]+)/i.exec(desc);
-  if (achMatch && achMatch[1]) {
-    return achMatch[1].trim().slice(0, 50);
-  }
-  // NEFT/MB/AXOMB00000000001/JANE DOE/BANK OF INDIA/Family
-  if (/^(?:NEFT|IMPS|RTGS)[-\/]/i.test(desc)) {
-    var parts = desc.split(/[-\/]/).map(function(p) { return p.trim(); });
-    for (var i = 1; i < parts.length; i++) {
-      var seg = parts[i];
-      if (!seg) continue;
-      if (/^(?:MB|IB|CR|DR|P2A|P2P|P2M|INB|TRF)$/i.test(seg)) continue;
-      if (/\d{4,}/.test(seg) || /^[A-Z0-9]{10,}$/.test(seg)) continue;
-      return seg.slice(0, 50);
-    }
-  }
-  // RD/926000000000001/ACCOUNT HOLDER
-  if (/^RD\/\d+\//i.test(desc)) {
-    return ('RD - ' + desc.split('/').slice(2).join(' ')).trim().slice(0, 50);
-  }
-  return desc.replace(/\s+/g, ' ').slice(0, 50).trim();
+  return parseNarrationDetails(rawDesc, txType).merchant;
 }
 
 function detectStatementPaymentMode_(rawDesc, accountKey) {
@@ -381,6 +340,7 @@ function parseBankStatementCsv(csvText, options) {
       monthKey: entry.dateInfo.monthKey,
       amount: entry.amount,
       txType: txType,
+      cashFlowSign: creditAmt > 0 && !(debitAmt > 0) ? 1 : -1,
       paymentMode: paymentMode,
       accountKey: accountKey,
       institution: instName,
@@ -425,6 +385,7 @@ function processBankStatementCsv_(csvText, options, commitToSheet) {
 
   var seenInCsvCounts = {};
   var toInsert = [];
+  var importedBalanceEvents = [];
   var skippedDuplicates = 0;
   var latestBalRow = null;
   var isDescending = parsed.rows.length > 1 &&
@@ -478,6 +439,24 @@ function processBankStatementCsv_(csvText, options, commitToSheet) {
       CategorizedAt: status === TX_STATUS.AUTO ? nowStr : '',
       NotifiedAt: ''
     });
+
+    var effectiveSign = catResult.txType === 'Credit'
+      ? 1
+      : (catResult.txType === 'Debit' ? -1 : item.cashFlowSign);
+    importedBalanceEvents.push({
+      accountKey: item.accountKey,
+      institution: item.institution,
+      paymentMode: item.paymentMode,
+      balanceType: options.isCreditCard ? 'Available Credit Limit' : 'Available Balance',
+      extractedBalance: null,
+      txDate: item.txDate,
+      txType: catResult.txType,
+      cashFlowSign: effectiveSign,
+      amount: item.amount,
+      merchant: item.merchant,
+      subject: 'CSV Statement Import (' + item.dateOnly + ')',
+      description: item.description
+    });
   });
 
   var summary = {
@@ -509,11 +488,17 @@ function processBankStatementCsv_(csvText, options, commitToSheet) {
     appendSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS, toInsert);
   }
 
-  if (options.updateAccountBalance && latestBalRow) {
-    var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
-    var accountsByKey = {};
-    accounts.forEach(function(a) { accountsByKey[a.AccountKey] = a; });
-    var touched = {};
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var accountsByKey = {};
+  accounts.forEach(function(a) { accountsByKey[a.AccountKey] = a; });
+  var touched = {};
+  var targetAcct = accountsByKey[parsed.accountKey];
+
+  if (targetAcct && isManualBalanceAccount_(targetAcct)) {
+    if (importedBalanceEvents.length > 0) {
+      applyTransactionEventsToAccounts_(importedBalanceEvents, accountsByKey, touched);
+    }
+  } else if (options.updateAccountBalance && latestBalRow) {
     updateAccountFromParsedEmail_(accountsByKey, touched, {
       accountKey: parsed.accountKey,
       institution: parsed.institution,
@@ -523,14 +508,11 @@ function processBankStatementCsv_(csvText, options, commitToSheet) {
       txDate: latestBalRow.txDate,
       subject: 'CSV Statement Import (' + latestBalRow.dateOnly + ')'
     });
-    var acct = accountsByKey[parsed.accountKey];
-    if (touched[parsed.accountKey]) {
-      if (acct._rowNumber) {
-        updateSheetRow(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, acct._rowNumber, acct);
-      } else {
-        appendSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, [acct]);
-      }
-    }
+  }
+
+  persistTouchedAccounts_(accountsByKey, touched);
+  if (Object.keys(touched).length > 0 && typeof syncGoalsCalculatedColumns_ === 'function') {
+    syncGoalsCalculatedColumns_();
   }
 
   summary.importedCount = toInsert.length;

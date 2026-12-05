@@ -77,6 +77,7 @@ test('detects credit card bill payment as Transfer to avoid double counting', ()
 
   assert.ok(parsed);
   assert.equal(parsed.txType, 'Transfer');
+  assert.equal(parsed.accountKey, 'HDFC-XX4321');
   assert.equal(parsed.amount, 18450);
   assert.equal(parsed.extractedBalance, 106080.5);
 });
@@ -139,4 +140,72 @@ test('does not drop real bank debit alert that contains promotional or e-stateme
   assert.equal(parsed.txType, 'Debit');
   assert.equal(parsed.merchant, 'SWIGGY');
   assert.equal(parsed.extractedBalance, 120000);
+});
+
+test('parses structured Axis Bank HTML table email with Amount Debited, Date & Time, and Transaction Info', () => {
+  const { ctx } = createGasSandbox();
+  const parsed = ctx.parseTransactionEmail({
+    messageId: 'm-axis-structured',
+    threadId: 't-axis-structured',
+    date: new Date('2026-12-05T12:35:00+05:30'),
+    from: 'alerts@axis.bank.in',
+    subject: 'Transaction Alert on your Axis Bank Account',
+    body: [
+      '<html><body><table>',
+      '<tr><td>Amount Debited:</td><td>INR 183.00</td></tr>',
+      '<tr><td>Account Number:</td><td>XX1234</td></tr>',
+      '<tr><td>Date &amp; Time:</td><td>05-12-26, 12:34:00 IST</td></tr>',
+      '<tr><td>Transaction Info:</td><td>UPI/P2M/633914787341/NEW BHAVANI SUPER M</td></tr>',
+      '</table><p>For any query contact Axis Bank.</p></body></html>'
+    ].join('')
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.paymentMode, 'UPI');
+  assert.equal(parsed.merchant, 'NEW BHAVANI SUPER M');
+  assert.equal(parsed.amount, 183);
+  assert.equal(parsed.txType, 'Debit');
+  assert.equal(parsed.accountKey, 'AXIS-XX1234');
+  assert.equal(parsed.txDate, '2026-12-05 12:34:00');
+  assert.equal(parsed.monthKey, '2026-12');
+  assert.equal(parsed.description, 'Transaction Info: UPI/P2M/633914787341/NEW BHAVANI SUPER M');
+});
+
+test('parses structured Amount Credited alert as Credit with UPI details', () => {
+  const { ctx } = createGasSandbox();
+  const parsed = ctx.parseTransactionEmail({
+    messageId: 'm-axis-credit',
+    threadId: 't-axis-credit',
+    date: new Date('2026-12-05T14:00:00+05:30'),
+    from: 'alerts@axis.bank.in',
+    subject: 'Credit Alert on your Axis Bank Account',
+    body: 'Amount Credited:\nINR 500.00\nAccount Number:\nXX1234\nDate & Time:\n05-12-26, 13:59:10 IST\nTransaction Info:\nUPI/P2A/633914000001/JOHN DOE'
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.txType, 'Credit');
+  assert.equal(parsed.amount, 500);
+  assert.equal(parsed.paymentMode, 'UPI');
+  assert.equal(parsed.merchant, 'JOHN DOE');
+  assert.equal(parsed.txDate, '2026-12-05 13:59:10');
+});
+
+test('extracts Total Credit Limit and Available Credit Limit from Credit Card alert without confusing amount', () => {
+  const { ctx } = createGasSandbox();
+  const parsed = ctx.parseTransactionEmail({
+    messageId: 'm-cc-limit',
+    threadId: 't-cc-limit',
+    date: new Date('2026-12-05T19:00:00+05:30'),
+    from: 'alerts@hdfcbank.net',
+    subject: 'Alert: HDFC Bank Credit Card Transaction',
+    body: 'INR 1,500.00 spent on HDFC Bank Credit Card XX9012 at SWIGGY on 05-12-26. Total Credit Limit: Rs. 1,50,000.00. Avl Credit Limit: Rs. 1,35,000.00.'
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.amount, 1500);
+  assert.equal(parsed.accountKey, 'HDFC-CC-9012');
+  assert.equal(parsed.paymentMode, 'Credit Card');
+  assert.equal(parsed.extractedBalance, 135000);
+  assert.equal(parsed.extractedTotalLimit, 150000);
+  assert.equal(parsed.balanceType, 'Available Credit Limit');
 });

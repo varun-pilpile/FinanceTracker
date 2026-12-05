@@ -333,4 +333,515 @@ test('UI templates have valid script syntax and disable save-rule / row-save opt
   assert.ok(appScriptHtml.includes("document.getElementById('eTxCreateRule').checked = false"));
   assert.ok(indexHtml.includes('id="btnSaveNewRule" onclick="submitNewRule()" disabled'));
   assert.ok(appScriptHtml.includes('class="btn btn-primary btn-sm rule-save-btn" onclick="saveRuleRow(\'${esc(r.RuleId)}\')" disabled'));
+  assert.ok(appScriptHtml.includes('Mode:'));
+  assert.ok(appScriptHtml.includes('Details:'));
+  assert.ok(appScriptHtml.includes('Transaction Info:'));
+  assert.ok(indexHtml.includes('id="balanceModal"'));
+  assert.ok(indexHtml.includes('id="mTxAccount"'));
+  assert.ok(appScriptHtml.includes('openAccountBalanceModal('));
+  assert.ok(appScriptHtml.includes('apiSaveAccountBalance'));
+  assert.ok(indexHtml.includes('id="btnDeleteAccount"'));
+  assert.ok(appScriptHtml.includes('apiDeleteAccount'));
+  assert.ok(indexHtml.includes('id="balCreditLimitFields"'));
+  assert.ok(indexHtml.includes('id="balTotalLimit"'));
+  assert.ok(indexHtml.includes('id="balLimitUsed"'));
+  assert.ok(appScriptHtml.includes('cc-bar-track'));
+  assert.ok(appScriptHtml.includes('Limit used:'));
+  assert.ok(appScriptHtml.includes('Total Limit:'));
+  assert.ok(appScriptHtml.includes('Balance (Total'));
+  assert.ok(indexHtml.includes('id="btnDeleteEditTx"'));
+  assert.ok(appScriptHtml.includes('deleteTransactionRow('));
+  assert.ok(appScriptHtml.includes('apiDeleteTransaction'));
+
+  // Execute client renderAccounts() against both Savings/Bank (even with -CC- key) and Credit Card accounts
+  const domStubs = {
+    totalCashPill: { textContent: '' },
+    accountsGrid: { innerHTML: '' }
+  };
+  const uiSandbox = {
+    document: { getElementById: (id) => domStubs[id] || { textContent: '', innerHTML: '', value: '' } },
+    window: { addEventListener: () => {} },
+    Chart: undefined
+  };
+  vm.runInNewContext(js, uiSandbox);
+  uiSandbox.renderAccounts([
+    {
+      AccountKey: 'AXIS-XX5782',
+      Institution: 'Axis Bank',
+      AccountType: 'Savings / Bank',
+      IncludeInCashBalance: true,
+      LatestBalance: 50000,
+      BalanceUpdatedAt: '2026-12-05 12:34:00'
+    },
+    {
+      AccountKey: 'AXIS-CC-9999',
+      Institution: 'Axis Bank',
+      AccountType: 'Savings / Bank',
+      IncludeInCashBalance: true,
+      LatestBalance: 12000,
+      BalanceUpdatedAt: '2026-12-05 12:34:00'
+    },
+    {
+      AccountKey: 'ICICI-CC-7744',
+      Institution: 'ICICI Bank',
+      AccountType: 'Credit Card',
+      IncludeInCashBalance: false,
+      LatestBalance: 88000,
+      TotalLimit: 100000,
+      BalanceUpdatedAt: '2026-12-05 12:34:00'
+    }
+  ], 62000);
+
+  const cards = domStubs.accountsGrid.innerHTML.split('<div class="account-card');
+  // cards[1] = AXIS-XX5782 (Savings / Bank), cards[2] = AXIS-CC-9999 (Savings / Bank), cards[3] = ICICI-CC-7744 (Credit Card)
+  assert.ok(cards[1].includes('Axis Bank • Savings / Bank'));
+  assert.ok(!cards[1].includes('cc-bar-wrap'));
+  assert.ok(!cards[1].includes('Limit used:'));
+
+  assert.ok(cards[2].includes('Axis Bank • Savings / Bank'));
+  assert.ok(!cards[2].includes('cc-bar-wrap'));
+  assert.ok(!cards[2].includes('Limit used:'));
+
+  assert.ok(cards[3].includes('ICICI Bank • Credit Card'));
+  assert.ok(cards[3].includes('cc-bar-wrap'));
+  assert.ok(cards[3].includes('Limit used:'));
+  assert.ok(cards[3].includes('Total Limit:'));
+  assert.ok(cards[3].includes('width:12%'));
+});
+
+test('Axis structured HTML email syncs with Transaction Info details and formats Telegram alert with Mode/Details/Debited/Date', () => {
+  const threads = [
+    makeMockThread('th-axis-info', [
+      {
+        messageId: 'msg-axis-info',
+        date: new Date('2026-12-05T12:35:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Debit Notification',
+        // Flattened plainBody vs structured htmlBody tests htmlBody preference!
+        plainBody: 'Amount Debited: INR 183.00 Account Number: XX1234 Date & Time: 05-12-26, 12:34:00 IST Transaction Info: UPI/P2M/633914787341/NEW BHAVANI SUPER M Disclaimer footer text',
+        htmlBody: '<table><tr><td>Amount Debited:</td><td>INR 183.00</td></tr><tr><td>Account Number:</td><td>XX1234</td></tr><tr><td>Date &amp; Time:</td><td>05-12-26, 12:34:00 IST</td></tr><tr><td>Transaction Info:</td><td>UPI/P2M/633914787341/NEW BHAVANI SUPER M</td></tr></table><p>Disclaimer footer text</p>'
+      }
+    ])
+  ];
+
+  const sandbox = createGasSandbox({
+    gmailThreads: threads,
+    initialProperties: {
+      TELEGRAM_BOT_TOKEN: '12345:TEST',
+      TELEGRAM_CHAT_ID: '9988',
+      WEB_APP_URL: 'https://script.google.com/macros/s/TEST/exec'
+    }
+  });
+  const { ctx, fetchLog } = sandbox;
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+
+  const check = ctx.runDailyEveningCheck({ skipSync: false });
+  assert.equal(check.notified, true);
+  assert.equal(check.pendingCount, 1);
+
+  const state = ctx.apiGetDashboardState(key, '2026-12');
+  assert.equal(state.pending.length, 1);
+  assert.equal(state.pending[0].PaymentMode, 'UPI');
+  assert.equal(state.pending[0].Merchant, 'NEW BHAVANI SUPER M');
+  assert.equal(state.pending[0].Amount, 183);
+  assert.equal(state.pending[0].TxType, 'Debit');
+  assert.equal(state.pending[0].TxDate, '2026-12-05 12:34:00');
+  assert.equal(state.pending[0].Description, 'Transaction Info: UPI/P2M/633914787341/NEW BHAVANI SUPER M');
+
+  const tgPayload = JSON.parse(fetchLog[0].params.payload);
+  assert.ok(tgPayload.text.includes('Debited INR 183.00'));
+  assert.ok(tgPayload.text.includes('Mode:</b> UPI'));
+  assert.ok(tgPayload.text.includes('Details:</b> NEW BHAVANI SUPER M'));
+  assert.ok(tgPayload.text.includes('2026-12-05 12:34:00'));
+});
+
+test('manual Cash & Bank balances increase/decrease when non-zero, ignore email Available Balance, and pause when zero', () => {
+  const threads = [];
+  const sandbox = createGasSandbox({ gmailThreads: threads });
+  const { ctx, setGmailThreads } = sandbox;
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+  const todayIst = ctx.formatIstDate(new Date());
+  const curMonth = ctx.formatIstMonthKey(new Date());
+
+  // 1. User manually adds Cash Wallet (CASH = 5000) without passing effectiveAt (same-day flow)
+  // Also verify Savings / Bank account with -CC- in AccountKey is NOT treated as a Credit Card
+  const bankWithCcKeyState = ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-CC-0001',
+    institution: 'Axis Bank',
+    accountType: 'Savings / Bank',
+    balance: 1000,
+    balanceMode: 'Manual',
+    includeInCashBalance: true
+  }, curMonth);
+  const bankWithCcKey = bankWithCcKeyState.accounts.find(a => a.AccountKey === 'AXIS-CC-0001');
+  assert.equal(bankWithCcKey.AccountType, 'Savings / Bank');
+  assert.equal(bankWithCcKey.CreditMetrics, undefined);
+  ctx.apiDeleteAccount(key, 'AXIS-CC-0001', curMonth);
+
+  const s1 = ctx.apiSaveAccountBalance(key, {
+    accountKey: 'CASH',
+    institution: 'Cash Wallet',
+    accountType: 'Cash',
+    balance: 5000,
+    balanceMode: 'Manual',
+    includeInCashBalance: true
+  }, curMonth);
+  let cashAcct = s1.accounts.find(a => a.AccountKey === 'CASH');
+  assert.equal(cashAcct.LatestBalance, 5000);
+  assert.equal(cashAcct.BalanceMode, 'Manual');
+  assert.equal(s1.investments.cashBalance, 5000);
+
+  // Adding a same-day Debit & Credit on CASH immediately updates the non-zero balance
+  const s2 = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 250,
+    merchant: 'Tea Stall',
+    category: 'Food & Dining',
+    txType: 'Debit',
+    accountKey: 'CASH'
+  }, curMonth);
+  cashAcct = s2.accounts.find(a => a.AccountKey === 'CASH');
+  assert.equal(cashAcct.LatestBalance, 4750);
+
+  const s3 = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 1000,
+    merchant: 'Cash Topup',
+    category: 'Income',
+    txType: 'Credit',
+    accountKey: 'CASH'
+  }, curMonth);
+  cashAcct = s3.accounts.find(a => a.AccountKey === 'CASH');
+  assert.equal(cashAcct.LatestBalance, 5750);
+
+  // 2. User manually sets Axis bank balance = 50,000 as of 2026-12-05 10:00:00
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-XX5782',
+    institution: 'Axis Bank',
+    accountType: 'Savings / Bank',
+    balance: 50000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-05 10:00:00',
+    includeInCashBalance: true
+  }, '2026-12');
+
+  // Reverse thread order in Gmail: newer 15:00 email (with Avl Bal 99,999 that MUST be ignored!),
+  // earlier post-anchor 12:34 debit email, and pre-anchor 08:00 email (must NOT subtract).
+  setGmailThreads([
+    makeMockThread('th-credit-new', [
+      {
+        messageId: 'm-credit-1500',
+        date: new Date('2026-12-05T15:00:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Credit Alert',
+        body: 'Amount Credited:\nINR 500.00\nAccount Number:\nXX5782\nDate & Time:\n05-12-26, 15:00:00 IST\nTransaction Info:\nUPI/P2A/111222/REFUND FRIEND\nAvailable Balance: INR 99,999.00'
+      }
+    ]),
+    makeMockThread('th-debit-1234', [
+      {
+        messageId: 'm-debit-1234',
+        date: new Date('2026-12-05T12:34:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Debit Alert',
+        body: 'Amount Debited:\nINR 183.00\nAccount Number:\nXX5782\nDate & Time:\n05-12-26, 12:34:00 IST\nTransaction Info:\nUPI/P2M/633914787341/NEW BHAVANI SUPER M'
+      }
+    ]),
+    makeMockThread('th-pre-anchor', [
+      {
+        messageId: 'm-debit-0800',
+        date: new Date('2026-12-05T08:00:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Early Debit Alert',
+        body: 'Amount Debited:\nINR 999.00\nAccount Number:\nXX5782\nDate & Time:\n05-12-26, 08:00:00 IST\nTransaction Info:\nUPI/P2M/000111/MORNING SHOP'
+      }
+    ])
+  ]);
+
+  const syncRes = ctx.syncGmailTransactions();
+  assert.equal(syncRes.importedCount, 3);
+
+  const s4 = ctx.apiGetDashboardState(key, '2026-12');
+  const axisAcct = s4.accounts.find(a => a.AccountKey === 'AXIS-XX5782');
+  // 50000 - 183 (12:34) + 500 (15:00) = 50317; 99999 Avl Bal and 08:00 pre-anchor debit both ignored
+  assert.equal(axisAcct.LatestBalance, 50317);
+  assert.equal(s4.investments.cashBalance, 56067); // 5750 + 50317
+
+  // Re-syncing does not double count
+  const reSync = ctx.syncGmailTransactions();
+  assert.equal(reSync.importedCount, 0);
+  const s4Again = ctx.apiGetDashboardState(key, '2026-12');
+  assert.equal(s4Again.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 50317);
+
+  // Flipping a post-anchor transaction from Debit to Credit updates manual balance by +2 * amount
+  const bhavaniTx = s4Again.spending.transactions.find(t => t.Merchant === 'NEW BHAVANI SUPER M');
+  const s5 = ctx.apiReclassifyTransaction(key, {
+    txId: bhavaniTx.TxId,
+    category: 'Income',
+    txType: 'Credit',
+    createRule: false
+  }, '2026-12');
+  assert.equal(s5.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 50683); // 50317 + 366
+
+  // 3. Zero-balance guard: when balance is 0, Debits & Credits leave it at 0
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'PETTY',
+    institution: 'Petty Wallet',
+    accountType: 'Cash',
+    balance: 0,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-01 00:00:00'
+  }, curMonth);
+  ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 100,
+    merchant: 'Snacks',
+    category: 'Food & Dining',
+    txType: 'Debit',
+    accountKey: 'PETTY'
+  }, curMonth);
+  const s6 = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 500,
+    merchant: 'Gift',
+    category: 'Income',
+    txType: 'Credit',
+    accountKey: 'PETTY'
+  }, curMonth);
+  assert.equal(s6.accounts.find(a => a.AccountKey === 'PETTY').LatestBalance, 0);
+
+  // 4. Direct Sheet cell edit via onEdit switches account into Manual mode
+  const acctSheet = ctx.getSpreadsheet().getSheetByName('Accounts');
+  const colBal = ctx.getColIndexMap(ctx.HEADERS.ACCOUNTS).LatestBalance + 1;
+  acctSheet.getRange(4, colBal).setValue(250);
+  ctx.onEdit({
+    range: acctSheet.getRange(4, colBal),
+    value: 250
+  });
+  const afterSheetEdit = ctx.apiGetDashboardState(key, curMonth);
+  const pettyEdited = afterSheetEdit.accounts.find(a => a.AccountKey === 'PETTY');
+  assert.equal(pettyEdited.LatestBalance, 250);
+  assert.equal(pettyEdited.BalanceMode, 'Manual');
+
+  // 5. Large debit clamps balance at 0, after which zero-balance guard pauses subsequent transactions
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'WALLET',
+    institution: 'Travel Wallet',
+    accountType: 'Cash',
+    balance: 100,
+    balanceMode: 'Manual'
+  }, curMonth);
+  ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 150,
+    merchant: 'Cab',
+    category: 'Transport & Fuel',
+    txType: 'Debit',
+    accountKey: 'WALLET'
+  }, curMonth);
+  const s7 = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 50,
+    merchant: 'Cashback',
+    category: 'Income',
+    txType: 'Credit',
+    accountKey: 'WALLET'
+  }, curMonth);
+  assert.equal(s7.accounts.find(a => a.AccountKey === 'WALLET').LatestBalance, 0);
+
+  // 6. Manual deletion removes account from balance display & Cash Balance while keeping Transactions intact
+  const txCountBefore = s7.spending.transactions.length;
+  const s8 = ctx.apiDeleteAccount(key, 'CASH', curMonth);
+  assert.equal(s8.accounts.some(a => a.AccountKey === 'CASH'), false);
+  assert.equal(s8.accounts.some(a => a.AccountKey === 'AXIS-XX5782'), true);
+  assert.equal(s8.spending.transactions.length, txCountBefore);
+
+  // Re-running sync on already-imported Gmail messages does NOT resurrect deleted accounts
+  ctx.apiDeleteAccount(key, 'AXIS-XX5782', curMonth);
+  const resyncAfterDelete = ctx.syncGmailTransactions();
+  assert.equal(resyncAfterDelete.importedCount, 0);
+  const s9 = ctx.apiGetDashboardState(key, curMonth);
+  assert.equal(s9.accounts.some(a => a.AccountKey === 'AXIS-XX5782'), false);
+});
+
+test('Credit Card accounts track Limit used, Total Limit, Balance (Total - Used), and horizontal bar graph percentages', () => {
+  const threads = [
+    makeMockThread('th-cc-init', [
+      {
+        messageId: 'm-cc-1',
+        date: new Date('2026-12-05T11:00:00+05:30'),
+        from: 'credit_cards@icicibank.com',
+        subject: 'ICICI Credit Card Alert',
+        body: 'Your ICICI Bank Credit Card XX7744 has been used for INR 2,000.00 at BLINKIT. Total Credit Limit: INR 1,00,000.00. Available Credit Limit: INR 88,000.00.'
+      }
+    ])
+  ];
+
+  const sandbox = createGasSandbox({ gmailThreads: threads });
+  const { ctx, setGmailThreads } = sandbox;
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+  ctx.syncGmailTransactions();
+
+  const state1 = ctx.apiGetDashboardState(key, '2026-12');
+  const cc1 = state1.accounts.find(a => a.AccountKey === 'ICICI-CC-7744');
+  assert.equal(cc1.AccountType, 'Credit Card');
+  assert.equal(cc1.TotalLimit, 100000);
+  assert.equal(cc1.LatestBalance, 88000);
+  assert.deepEqual(cc1.CreditMetrics, {
+    hasTotalLimit: true,
+    totalLimit: 100000,
+    limitUsed: 12000,
+    balance: 88000,
+    usedPct: 12,
+    availPct: 88
+  });
+  assert.equal(state1.investments.cashBalance, 0);
+
+  // Manual Credit Card setup specifying Total Limit + Limit Used -> Balance = Total - Used
+  const state2 = ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-CC-5566',
+    institution: 'Axis Bank',
+    accountType: 'Credit Card',
+    totalLimit: 200000,
+    limitUsed: 50000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-05 10:00:00',
+    includeInCashBalance: false
+  }, '2026-12');
+
+  let cc2 = state2.accounts.find(a => a.AccountKey === 'AXIS-CC-5566');
+  assert.equal(cc2.LatestBalance, 150000);
+  assert.deepEqual(cc2.CreditMetrics, {
+    hasTotalLimit: true,
+    totalLimit: 200000,
+    limitUsed: 50000,
+    balance: 150000,
+    usedPct: 25,
+    availPct: 75
+  });
+
+  // Subsequent CC spend (+Debit) and CC bill payment received (+Credit) adjust Limit used & Balance automatically
+  setGmailThreads([
+    makeMockThread('th-axis-cc-spend', [
+      {
+        messageId: 'm-cc-spend',
+        date: new Date('2026-12-05T12:00:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Axis Bank Credit Card Alert',
+        body: 'Transaction of INR 10,000.00 spent on Axis Bank Credit Card XX5566 at MAKEMYTRIP.'
+      },
+      {
+        messageId: 'm-cc-repay',
+        date: new Date('2026-12-05T16:00:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Credit Card Payment Received',
+        body: 'Payment of INR 20,000.00 has been received towards your Axis Bank Credit Card XX5566.'
+      }
+    ])
+  ]);
+  ctx.syncGmailTransactions();
+
+  const state3 = ctx.apiGetDashboardState(key, '2026-12');
+  cc2 = state3.accounts.find(a => a.AccountKey === 'AXIS-CC-5566');
+  // 150000 - 10000 + 20000 = 160000 available -> limitUsed = 40000 (20%)
+  assert.deepEqual(cc2.CreditMetrics, {
+    hasTotalLimit: true,
+    totalLimit: 200000,
+    limitUsed: 40000,
+    balance: 160000,
+    usedPct: 20,
+    availPct: 80
+  });
+});
+
+test('apiDeleteTransaction deletes transactions, reverses Manual non-zero balance, skips pre-anchor reversals, and blocks Gmail re-sync', () => {
+  const threads = [
+    makeMockThread('th-del-1', [
+      {
+        messageId: 'm-pre-anchor',
+        date: new Date('2026-12-05T08:00:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Early Debit',
+        body: 'Amount Debited:\nINR 500.00\nAccount Number:\nXX5782\nDate & Time:\n05-12-26, 08:00:00 IST\nTransaction Info:\nUPI/P2M/000001/OLD COFFEE'
+      },
+      {
+        messageId: 'm-post-anchor',
+        date: new Date('2026-12-05T12:34:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Post Debit',
+        body: 'Amount Debited:\nINR 183.00\nAccount Number:\nXX5782\nDate & Time:\n05-12-26, 12:34:00 IST\nTransaction Info:\nUPI/P2M/633914787341/NEW BHAVANI SUPER M'
+      }
+    ])
+  ];
+
+  const sandbox = createGasSandbox({ gmailThreads: threads });
+  const { ctx } = sandbox;
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+  const curMonth = ctx.formatIstMonthKey(new Date());
+  const todayIst = ctx.formatIstDate(new Date());
+
+  // Set Manual balance for AXIS-XX5782 after 08:00 and before 12:34, plus Cash Wallet
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-XX5782',
+    institution: 'Axis Bank',
+    accountType: 'Savings / Bank',
+    balance: 10000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-05 10:00:00',
+    includeInCashBalance: true
+  }, '2026-12');
+
+  ctx.syncGmailTransactions();
+
+  let state = ctx.apiGetDashboardState(key, '2026-12');
+  // Only post-anchor 183 subtracted -> 9817; both tx exist in Transactions (and pending)
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 9817);
+  assert.equal(state.spending.transactions.length, 2);
+  assert.equal(state.spending.totalSpent, 683);
+
+  // Deleting post-anchor Gmail transaction removes it from pending & Transactions, reverses +183 -> 10000
+  const postTx = state.spending.transactions.find(t => t.Merchant === 'NEW BHAVANI SUPER M');
+  state = ctx.apiDeleteTransaction(key, postTx.TxId, '2026-12');
+  assert.equal(state.spending.transactions.length, 1);
+  assert.equal(state.pending.length, 1);
+  assert.equal(state.spending.totalSpent, 500);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 10000);
+
+  // Re-syncing Gmail must NOT re-import deleted m-post-anchor
+  const syncAgain = ctx.syncGmailTransactions();
+  assert.equal(syncAgain.importedCount, 0);
+  state = ctx.apiGetDashboardState(key, '2026-12');
+  assert.equal(state.spending.transactions.length, 1);
+
+  // Deleting pre-anchor transaction removes it WITHOUT altering current Manual balance (still 10000)
+  const preTx = state.spending.transactions.find(t => t.Merchant === 'OLD COFFEE');
+  state = ctx.apiDeleteTransaction(key, preTx.TxId, '2026-12');
+  assert.equal(state.spending.transactions.length, 0);
+  assert.equal(state.pending.length, 0);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 10000);
+
+  // Deleting manual CASH Debit reverses Cash Balance cleanly
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'CASH',
+    institution: 'Cash Wallet',
+    accountType: 'Cash',
+    balance: 2000,
+    balanceMode: 'Manual',
+    includeInCashBalance: true
+  }, curMonth);
+  let cashState = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 350,
+    merchant: 'Fruit Vendor',
+    category: 'Groceries',
+    txType: 'Debit',
+    accountKey: 'CASH'
+  }, curMonth);
+  assert.equal(cashState.accounts.find(a => a.AccountKey === 'CASH').LatestBalance, 1650);
+  const cashTx = cashState.spending.transactions.find(t => t.Merchant === 'Fruit Vendor');
+  cashState = ctx.apiDeleteTransaction(key, cashTx.TxId, curMonth);
+  assert.equal(cashState.accounts.find(a => a.AccountKey === 'CASH').LatestBalance, 2000);
 });

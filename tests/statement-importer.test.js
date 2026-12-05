@@ -192,3 +192,42 @@ test('rowToObject converts Google Sheets Date cells back to IST strings so googl
   assert.equal(typeof obj.MonthKey, 'string');
   assert.equal(obj.MonthKey, '2026-11');
 });
+
+test('CSV import adjusts non-zero Manual Balance account only for post-anchor non-duplicate rows', () => {
+  const { ctx } = createGasSandbox();
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+
+  // Set manual balance = 10,000 effective from 2026-11-15
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-XX5678',
+    institution: 'Axis Bank',
+    accountType: 'Savings / Bank',
+    balance: 10000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-11-15 00:00:00'
+  }, '2026-11');
+
+  const csv = [
+    'Tran Date,Particulars,Debit,Credit,Balance',
+    '10-11-2026,UPI/P2M/1001/PRE ANCHOR SHOP,1000.00,,80000.00',
+    '20-11-2026,UPI/P2M/1002/POST ANCHOR MART,200.00,,85000.00',
+    '22-11-2026,NEFT/REFUND,0.00,500.00,85500.00'
+  ].join('\n');
+
+  const state1 = ctx.apiImportStatementCsv(key, {
+    csvText: csv,
+    options: { institutionCode: 'AXIS', last4: '5678', onlyCurrentMonthPending: false, updateAccountBalance: true }
+  }, '2026-11');
+
+  const axisAcct = state1.accounts.find(a => a.AccountKey === 'AXIS-XX5678');
+  // 10-11 skipped (pre-anchor), -200 (20-11) + 500 (22-11) = 10300; CSV closing balance 85500 ignored in Manual mode
+  assert.equal(axisAcct.LatestBalance, 10300);
+
+  // Re-importing the exact same CSV skips duplicates and keeps 10300
+  const state2 = ctx.apiImportStatementCsv(key, {
+    csvText: csv,
+    options: { institutionCode: 'AXIS', last4: '5678', onlyCurrentMonthPending: false }
+  }, '2026-11');
+  assert.equal(state2.accounts.find(a => a.AccountKey === 'AXIS-XX5678').LatestBalance, 10300);
+});

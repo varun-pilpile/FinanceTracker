@@ -3,6 +3,38 @@
  * and latest-email-only account balance updating.
  */
 
+var DELETED_GMAIL_IDS_PROP = 'DELETED_GMAIL_IDS';
+
+function getDeletedGmailIdList_() {
+  var raw = PropertiesService.getScriptProperties().getProperty(DELETED_GMAIL_IDS_PROP);
+  if (!raw) return [];
+  try {
+    var parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function getDeletedGmailIdsMap_() {
+  var map = {};
+  getDeletedGmailIdList_().forEach(function(id) {
+    if (id) map[id] = true;
+  });
+  return map;
+}
+
+function recordDeletedGmailId_(msgId) {
+  var id = String(msgId || '').trim();
+  if (!id) return;
+  var list = getDeletedGmailIdList_().filter(function(x) { return x !== id; });
+  list.push(id);
+  if (list.length > 300) {
+    list = list.slice(list.length - 300);
+  }
+  PropertiesService.getScriptProperties().setProperty(DELETED_GMAIL_IDS_PROP, JSON.stringify(list));
+}
+
 function getOrCreateGmailLabel(labelName) {
   var label = GmailApp.getUserLabelByName(labelName);
   if (!label) {
@@ -30,7 +62,7 @@ function syncGmailTransactions(options) {
 
   var settings = getSettingsMap();
   var existingTx = readSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS);
-  var existingMsgIds = {};
+  var existingMsgIds = getDeletedGmailIdsMap_();
   var existingSigs = {};
   existingTx.forEach(function(r) {
     if (r.GmailMessageId) existingMsgIds[String(r.GmailMessageId)] = true;
@@ -47,6 +79,7 @@ function syncGmailTransactions(options) {
   var processedLabel = getOrCreateGmailLabel(PROCESSED_GMAIL_LABEL);
 
   var newTxRows = [];
+  var syncedBalanceEvents = [];
   var ruleHitDeltas = {};
   var touchedAccounts = {};
   var skippedDuplicates = 0;
@@ -70,7 +103,11 @@ function syncGmailTransactions(options) {
       var plainBody = typeof msg.getPlainBody === 'function' ? String(msg.getPlainBody() || '') : '';
       var htmlBody = typeof msg.getBody === 'function' ? String(msg.getBody() || '') : '';
       var rawBody = plainBody;
-      if (!rawBody.trim() || !/(?:Rs\.?|INR|₹)\s*[0-9]/i.test(rawBody)) {
+      if (
+        !rawBody.trim() ||
+        !/(?:Rs\.?|INR|₹)\s*[0-9]/i.test(rawBody) ||
+        (/<\/(?:tr|td|div|p)>/i.test(htmlBody) && /(?:Rs\.?|INR|₹)\s*[0-9]/i.test(htmlBody))
+      ) {
         if (htmlBody.trim()) {
           rawBody = htmlBody;
         }
@@ -127,7 +164,24 @@ function syncGmailTransactions(options) {
         ruleHitDeltas[rId] = (ruleHitDeltas[rId] || 0) + 1;
       }
 
-      updateAccountFromParsedEmail_(accountsByKey, touchedAccounts, parsed);
+      var effectiveSign = catResult.txType === 'Credit'
+        ? 1
+        : (catResult.txType === 'Debit' ? -1 : parsed.cashFlowSign);
+      syncedBalanceEvents.push({
+        accountKey: parsed.accountKey,
+        institution: parsed.institution,
+        paymentMode: parsed.paymentMode,
+        balanceType: parsed.balanceType,
+        extractedBalance: parsed.extractedBalance,
+        extractedTotalLimit: parsed.extractedTotalLimit,
+        txDate: parsed.txDate,
+        txType: catResult.txType,
+        cashFlowSign: effectiveSign,
+        amount: parsed.amount,
+        merchant: parsed.merchant,
+        subject: parsed.subject,
+        description: parsed.description
+      });
     }
 
     if (threadHandled && typeof thread.addLabel === 'function') {
@@ -135,22 +189,16 @@ function syncGmailTransactions(options) {
     }
   }
 
+  applyTransactionEventsToAccounts_(syncedBalanceEvents, accountsByKey, touchedAccounts);
+
   if (newTxRows.length > 0) {
     appendSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS, newTxRows);
   }
 
-  // Persist account updates (newly discovered accounts or newer extracted balances)
-  var newAccounts = [];
-  Object.keys(touchedAccounts).forEach(function(key) {
-    var acct = accountsByKey[key];
-    if (acct._rowNumber) {
-      updateSheetRow(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, acct._rowNumber, acct);
-    } else {
-      newAccounts.push(acct);
-    }
-  });
-  if (newAccounts.length > 0) {
-    appendSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, newAccounts);
+  // Persist account updates (newly discovered accounts, email balances, or manual +/- adjustments)
+  persistTouchedAccounts_(accountsByKey, touchedAccounts);
+  if (Object.keys(touchedAccounts).length > 0 && typeof syncGoalsCalculatedColumns_ === 'function') {
+    syncGoalsCalculatedColumns_();
   }
 
   // Update rule hit counts
@@ -179,38 +227,218 @@ function syncGmailTransactions(options) {
   };
 }
 
+function parseOptionalBalance_(val) {
+  if (val === '' || val === null || val === undefined) return null;
+  if (typeof val === 'number') return isFinite(val) ? round2(val) : null;
+  var cleaned = String(val).replace(/[₹,\s]|Rs\.?|INR/gi, '').trim();
+  if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
+  var num = parseFloat(cleaned);
+  return isFinite(num) ? round2(num) : null;
+}
+
+function isManualBalanceAccount_(acct) {
+  if (!acct) return false;
+  var mode = String(acct.BalanceMode || '').trim().toLowerCase();
+  if (mode === 'manual') return true;
+  if (mode === 'email') return false;
+  var src = String(acct.BalanceSourceSubject || '').trim().toLowerCase();
+  return src.indexOf('manual') === 0;
+}
+
+function getAccountManualAnchor_(acct) {
+  if (!acct) return '';
+  return String(acct.ManualAnchorAt || acct.BalanceUpdatedAt || '').trim();
+}
+
+function normalizeAccountTimestamp_(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return formatIstDateTime(new Date());
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return s + ' 00:00:00';
+  }
+  var mShort = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})$/.exec(s);
+  if (mShort) {
+    return mShort[1] + ' ' + mShort[2] + ':00';
+  }
+  var mFull = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/.exec(s);
+  if (mFull) {
+    return mFull[1] + ' ' + mFull[2];
+  }
+  var parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return formatIstDateTime(parsed);
+  }
+  return formatIstDateTime(new Date());
+}
+
+function resolveTransactionBalanceSign_(item) {
+  if (!item) return -1;
+  if (item.cashFlowSign === 1 || item.cashFlowSign === -1) {
+    return item.cashFlowSign;
+  }
+  var txType = String(item.txType || item.TxType || '').trim();
+  if (txType === 'Credit') return 1;
+  if (txType === 'Debit') return -1;
+  if (txType === 'Transfer') {
+    var desc = String(item.description || item.Description || item.subject || '');
+    var mode = String(item.paymentMode || item.PaymentMode || '');
+    var hasCredit = CREDIT_PATTERNS.some(function(r) { return r.test(desc); }) || /received\s+towards/i.test(desc);
+    var hasDebit = DEBIT_PATTERNS.some(function(r) { return r.test(desc); });
+    if ((hasCredit && !hasDebit) || (/credit\s*card/i.test(mode) && /received/i.test(desc))) {
+      return 1;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+function adjustManualAccountBalance_(acct, delta, txDate, txLabel) {
+  if (!acct || !(Math.abs(delta) > 0)) return false;
+  var curBal = parseOptionalBalance_(acct.LatestBalance);
+  if (curBal === null || curBal === 0) {
+    return false;
+  }
+  var nextBal = round2(curBal + delta);
+  if (curBal > 0 && nextBal < 0) {
+    nextBal = 0;
+  }
+  acct.LatestBalance = nextBal;
+  acct.BalanceMode = 'Manual';
+  if (!acct.ManualAnchorAt) {
+    acct.ManualAnchorAt = String(acct.BalanceUpdatedAt || txDate || formatIstDateTime(new Date()));
+  }
+  if (txDate && (!acct.BalanceUpdatedAt || String(txDate) >= String(acct.BalanceUpdatedAt))) {
+    acct.BalanceUpdatedAt = String(txDate);
+  }
+  var signPrefix = delta >= 0 ? '+₹' : '-₹';
+  var labelPart = txLabel ? (' • ' + String(txLabel).slice(0, 28)) : '';
+  acct.BalanceSourceSubject = 'Manual Balance (' + signPrefix + round2(Math.abs(delta)).toFixed(2) + labelPart + ')';
+  return true;
+}
+
+function persistTouchedAccounts_(accountsByKey, touchedAccounts) {
+  var newAccounts = [];
+  Object.keys(touchedAccounts || {}).forEach(function(key) {
+    var acct = accountsByKey[key];
+    if (!acct) return;
+    if (acct._rowNumber) {
+      updateSheetRow(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, acct._rowNumber, acct);
+    } else {
+      newAccounts.push(acct);
+    }
+  });
+  if (newAccounts.length > 0) {
+    appendSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS, newAccounts);
+  }
+}
+
+function applyTransactionEventsToAccounts_(events, accountsByKey, touchedAccounts) {
+  var sorted = (events || []).slice().sort(function(a, b) {
+    return String(a.txDate || '').localeCompare(String(b.txDate || ''));
+  });
+  var baselineByKey = {};
+  Object.keys(accountsByKey || {}).forEach(function(k) {
+    baselineByKey[k] = getAccountManualAnchor_(accountsByKey[k]);
+  });
+  sorted.forEach(function(ev) {
+    updateAccountFromParsedEmail_(accountsByKey, touchedAccounts, ev, baselineByKey);
+  });
+}
+
 /**
- * Updates account balance strictly from parsed balance text when the email is newer.
- * Never performs synthetic arithmetic when balance text is absent.
+ * Updates account balance:
+ * - For Manual Balance accounts: ignores email Available Balance and increases/decreases
+ *   non-zero balance for newer transactions (>= ManualAnchorAt).
+ * - For Email-tracked accounts: updates strictly from newer parsed Available Balance text.
  */
-function updateAccountFromParsedEmail_(accountsByKey, touchedAccounts, parsed) {
+function updateAccountFromParsedEmail_(accountsByKey, touchedAccounts, parsed, baselineByKey) {
   var key = parsed.accountKey;
   var isCreditCard = parsed.paymentMode === 'Credit Card' || parsed.balanceType === 'Available Credit Limit';
   var existing = accountsByKey[key];
+  var hasExtractedBal = parsed.extractedBalance !== null && parsed.extractedBalance !== undefined;
+  var hasExtractedLimit = parsed.extractedTotalLimit !== null && parsed.extractedTotalLimit !== undefined;
 
   if (!existing) {
     existing = {
       AccountKey: key,
       Institution: parsed.institution,
-      AccountType: isCreditCard ? 'Credit Card' : 'Savings / Bank',
+      AccountType: key === 'CASH' ? 'Cash' : (isCreditCard ? 'Credit Card' : 'Savings / Bank'),
       IncludeInCashBalance: !isCreditCard,
-      LatestBalance: parsed.extractedBalance !== null ? parsed.extractedBalance : '',
-      BalanceUpdatedAt: parsed.extractedBalance !== null ? parsed.txDate : '',
-      BalanceSourceSubject: parsed.extractedBalance !== null ? parsed.subject : '',
-      LinkedGoal: ''
+      LatestBalance: hasExtractedBal ? parsed.extractedBalance : '',
+      BalanceUpdatedAt: hasExtractedBal ? parsed.txDate : '',
+      BalanceSourceSubject: hasExtractedBal ? (parsed.subject || '') : '',
+      LinkedGoal: '',
+      BalanceMode: 'Email',
+      ManualAnchorAt: '',
+      TotalLimit: hasExtractedLimit ? parsed.extractedTotalLimit : ''
     };
     accountsByKey[key] = existing;
     touchedAccounts[key] = true;
     return;
   }
 
-  if (parsed.extractedBalance !== null) {
-    var existingTs = String(existing.BalanceUpdatedAt || '');
-    if (!existingTs || String(parsed.txDate) >= existingTs) {
-      existing.LatestBalance = parsed.extractedBalance;
-      existing.BalanceUpdatedAt = parsed.txDate;
-      existing.BalanceSourceSubject = parsed.subject;
-      touchedAccounts[key] = true;
+  if (isManualBalanceAccount_(existing)) {
+    var anchorTs = baselineByKey && baselineByKey[key] !== undefined
+      ? baselineByKey[key]
+      : getAccountManualAnchor_(existing);
+    var amount = parseAmountNumber(parsed.amount);
+    if (amount > 0 && (!anchorTs || !parsed.txDate || String(parsed.txDate) >= anchorTs)) {
+      var sign = resolveTransactionBalanceSign_(parsed);
+      var delta = round2(sign * amount);
+      if (adjustManualAccountBalance_(existing, delta, parsed.txDate, parsed.merchant || parsed.subject)) {
+        touchedAccounts[key] = true;
+      }
     }
+    return;
   }
+
+  var existingTs = String(existing.BalanceUpdatedAt || '');
+  if (hasExtractedBal && (!existingTs || String(parsed.txDate) >= existingTs)) {
+    existing.LatestBalance = parsed.extractedBalance;
+    existing.BalanceUpdatedAt = parsed.txDate;
+    existing.BalanceSourceSubject = parsed.subject || '';
+    if (!existing.BalanceMode) existing.BalanceMode = 'Email';
+    touchedAccounts[key] = true;
+  }
+  if (hasExtractedLimit && (!existing.TotalLimit || !existingTs || String(parsed.txDate) >= existingTs)) {
+    existing.TotalLimit = parsed.extractedTotalLimit;
+    touchedAccounts[key] = true;
+  }
+}
+
+function isCreditCardAccount_(acct) {
+  if (!acct) return false;
+  var acctType = String(acct.AccountType || '').trim();
+  if (acctType) {
+    return acctType.toLowerCase() === 'credit card';
+  }
+  return /-CC-/i.test(String(acct.AccountKey || ''));
+}
+
+function computeCreditCardMetrics(acct) {
+  var totalLimit = parseOptionalBalance_(acct && acct.TotalLimit);
+  var rawBal = parseOptionalBalance_(acct && acct.LatestBalance);
+  var validTotal = totalLimit !== null && totalLimit > 0 ? totalLimit : null;
+  if (validTotal !== null && rawBal !== null) {
+    var limitUsed = Math.max(0, round2(validTotal - rawBal));
+    var availBal = round2(validTotal - limitUsed);
+    var usedPct = round2(Math.min(100, Math.max(0, (limitUsed / validTotal) * 100)));
+    var availPct = round2(Math.max(0, 100 - usedPct));
+    return {
+      hasTotalLimit: true,
+      totalLimit: validTotal,
+      limitUsed: limitUsed,
+      balance: availBal,
+      usedPct: usedPct,
+      availPct: availPct
+    };
+  }
+  return {
+    hasTotalLimit: validTotal !== null,
+    totalLimit: validTotal,
+    limitUsed: null,
+    balance: rawBal,
+    usedPct: 0,
+    availPct: rawBal !== null && rawBal > 0 ? 100 : 0
+  };
 }

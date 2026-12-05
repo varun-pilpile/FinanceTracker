@@ -26,11 +26,18 @@ function buildTelegramReminderMessage(pendingRows, webAppUrl) {
   var maxItems = Math.min(pendingRows.length, 10);
   for (var i = 0; i < maxItems; i++) {
     var row = pendingRows[i];
-    var datePart = String(row.TxDate || '').slice(0, 10);
-    var amt = formatInr(parseAmountNumber(row.Amount));
+    var datePart = String(row.TxDate || '').slice(0, 19);
+    var amtNum = parseAmountNumber(row.Amount);
+    var amtInr = 'INR ' + amtNum.toFixed(2);
+    var actionWord = row.TxType === 'Credit' ? 'Credited' : (row.TxType === 'Transfer' ? 'Transfer' : 'Debited');
+    var mode = escapeTelegramHtml(row.PaymentMode || 'Other');
     var merchant = escapeTelegramHtml(row.Merchant || 'Unknown');
     var acct = escapeTelegramHtml(row.AccountKey || '');
-    lines.push('• <code>' + datePart + '</code> | <b>' + escapeTelegramHtml(amt) + '</b> | ' + merchant + (acct ? ' (' + acct + ')' : ''));
+    lines.push(
+      '• <b>' + actionWord + ' ' + escapeTelegramHtml(amtInr) + '</b> | <b>Mode:</b> ' + mode +
+      ' | <b>Details:</b> ' + merchant + ' | <b>Date:</b> <code>' + escapeTelegramHtml(datePart) + '</code>' +
+      (acct ? ' (' + acct + ')' : '')
+    );
   }
 
   if (pendingRows.length > maxItems) {

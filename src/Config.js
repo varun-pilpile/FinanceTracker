@@ -28,7 +28,8 @@ var HEADERS = {
   ],
   ACCOUNTS: [
     'AccountKey', 'Institution', 'AccountType', 'IncludeInCashBalance',
-    'LatestBalance', 'BalanceUpdatedAt', 'BalanceSourceSubject', 'LinkedGoal'
+    'LatestBalance', 'BalanceUpdatedAt', 'BalanceSourceSubject', 'LinkedGoal',
+    'BalanceMode', 'ManualAnchorAt', 'TotalLimit'
   ],
   CATEGORY_RULES: [
     'RuleId', 'Pattern', 'MatchType', 'Category', 'TxTypeOverride',
