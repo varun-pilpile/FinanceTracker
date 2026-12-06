@@ -126,6 +126,10 @@ function syncGmailTransactions(options) {
         continue;
       }
 
+      var resolvedAccountKey = findMatchingAccountKey_(accountsByKey, parsed.accountKey) || parsed.accountKey;
+      parsed.accountKey = resolvedAccountKey;
+      parsed.dedupSignature = buildDedupSignature(parsed.dateOnly, parsed.amount, resolvedAccountKey, parsed.merchant);
+
       if (existingSigs[parsed.dedupSignature]) {
         existingMsgIds[msgId] = true;
         skippedDuplicates++;
@@ -351,8 +355,70 @@ function applyTransactionEventsToAccounts_(events, accountsByKey, touchedAccount
  *   non-zero balance for newer transactions (>= ManualAnchorAt).
  * - For Email-tracked accounts: updates strictly from newer parsed Available Balance text.
  */
+function extractAccountLast4_(accountKey) {
+  var s = String(accountKey || '').trim();
+  var m = /(?:^|[^0-9])(\d{4})$/.exec(s) || /^(\d{4})$/.exec(s);
+  return m ? m[1] : '';
+}
+
+function getKnownBankPrefix_(accountKey) {
+  var prefix = String(accountKey || '').trim().toUpperCase().split(/[-_\s]/)[0];
+  if (!prefix || prefix === 'BANK' || prefix === 'CASH' || prefix === 'UNKNOWN') return '';
+  if (typeof INSTITUTION_MAP !== 'undefined' && Array.isArray(INSTITUTION_MAP)) {
+    for (var i = 0; i < INSTITUTION_MAP.length; i++) {
+      if (INSTITUTION_MAP[i].code === prefix) return prefix;
+    }
+  }
+  return '';
+}
+
+function findMatchingAccountKey_(accountsOrMap, targetKey) {
+  var rawTarget = String(targetKey || '').trim();
+  if (!rawTarget) return '';
+  var list = Array.isArray(accountsOrMap)
+    ? accountsOrMap
+    : Object.keys(accountsOrMap || {}).map(function(k) { return accountsOrMap[k]; });
+  if (!list.length) return '';
+
+  var targetUpper = rawTarget.toUpperCase();
+  for (var i = 0; i < list.length; i++) {
+    if (String(list[i].AccountKey || '').trim().toUpperCase() === targetUpper) {
+      return list[i].AccountKey;
+    }
+  }
+
+  var targetLast4 = extractAccountLast4_(rawTarget);
+  if (!targetLast4) return '';
+  var targetBank = getKnownBankPrefix_(rawTarget);
+
+  var candidates = [];
+  for (var j = 0; j < list.length; j++) {
+    var acct = list[j];
+    var acctLast4 = extractAccountLast4_(acct.AccountKey);
+    if (!acctLast4 || acctLast4 !== targetLast4) continue;
+    var acctBank = getKnownBankPrefix_(acct.AccountKey);
+    if (targetBank && acctBank && targetBank !== acctBank) continue;
+    candidates.push({
+      key: acct.AccountKey,
+      sameBank: Boolean(targetBank && acctBank && targetBank === acctBank),
+      isManual: isManualBalanceAccount_(acct),
+      hasBal: parseOptionalBalance_(acct.LatestBalance) !== null
+    });
+  }
+
+  if (!candidates.length) return '';
+  candidates.sort(function(a, b) {
+    if (a.sameBank !== b.sameBank) return a.sameBank ? -1 : 1;
+    if (a.isManual !== b.isManual) return a.isManual ? -1 : 1;
+    if (a.hasBal !== b.hasBal) return a.hasBal ? -1 : 1;
+    return 0;
+  });
+  return candidates[0].key;
+}
+
 function updateAccountFromParsedEmail_(accountsByKey, touchedAccounts, parsed, baselineByKey) {
-  var key = parsed.accountKey;
+  var matchedKey = findMatchingAccountKey_(accountsByKey, parsed.accountKey);
+  var key = matchedKey || parsed.accountKey;
   var isCreditCard = parsed.paymentMode === 'Credit Card' || parsed.balanceType === 'Available Credit Limit';
   var existing = accountsByKey[key];
   var hasExtractedBal = parsed.extractedBalance !== null && parsed.extractedBalance !== undefined;
@@ -413,6 +479,55 @@ function isCreditCardAccount_(acct) {
     return acctType.toLowerCase() === 'credit card';
   }
   return /-CC-/i.test(String(acct.AccountKey || ''));
+}
+
+function resolveAccountKeyForPaymentMode_(paymentMode, accounts, currentAccountKey) {
+  var mode = String(paymentMode || '').trim();
+  var list = accounts || [];
+  var curKey = String(currentAccountKey || '').trim();
+  var curAcct = null;
+  for (var i = 0; i < list.length; i++) {
+    if (String(list[i].AccountKey || '').trim() === curKey) {
+      curAcct = list[i];
+      break;
+    }
+  }
+
+  if (mode === 'Cash') {
+    for (var c = 0; c < list.length; c++) {
+      if (String(list[c].AccountKey || '').trim() === 'CASH' || String(list[c].AccountType || '').trim() === 'Cash') {
+        return list[c].AccountKey;
+      }
+    }
+    return 'CASH';
+  }
+
+  if (mode === 'Credit Card') {
+    if (curAcct && isCreditCardAccount_(curAcct)) {
+      return curAcct.AccountKey;
+    }
+    for (var cc = 0; cc < list.length; cc++) {
+      if (isCreditCardAccount_(list[cc])) {
+        return list[cc].AccountKey;
+      }
+    }
+    return curKey || 'CASH';
+  }
+
+  if (mode === 'UPI' || mode === 'Debit Card' || mode === 'NetBanking' || mode === 'ATM') {
+    if (curAcct && !isCreditCardAccount_(curAcct) && curAcct.AccountKey !== 'CASH' && String(curAcct.AccountType || '').trim() !== 'Cash') {
+      return curAcct.AccountKey;
+    }
+    for (var b = 0; b < list.length; b++) {
+      var a = list[b];
+      if (!isCreditCardAccount_(a) && a.AccountKey !== 'CASH' && String(a.AccountType || '').trim() !== 'Cash') {
+        return a.AccountKey;
+      }
+    }
+    return curKey || 'CASH';
+  }
+
+  return curKey || 'CASH';
 }
 
 function computeCreditCardMetrics(acct) {

@@ -66,6 +66,8 @@ var TX_STATUS = {
 
 var TX_TYPES = ['Debit', 'Credit', 'Transfer'];
 
+var PAYMENT_MODES = ['UPI', 'Cash', 'Credit Card', 'Debit Card', 'NetBanking', 'ATM', 'Other'];
+
 var DEFAULT_CATEGORIES = [
   'Food & Dining',
   'Groceries',

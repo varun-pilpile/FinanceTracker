@@ -352,6 +352,13 @@ test('UI templates have valid script syntax and disable save-rule / row-save opt
   assert.ok(indexHtml.includes('id="btnDeleteEditTx"'));
   assert.ok(appScriptHtml.includes('deleteTransactionRow('));
   assert.ok(appScriptHtml.includes('apiDeleteTransaction'));
+  assert.ok(indexHtml.includes('id="mTxPaymentMode"'));
+  assert.ok(indexHtml.includes('id="eTxPaymentMode"'));
+  assert.ok(indexHtml.includes('id="eTxAccount"'));
+  assert.ok(appScriptHtml.includes('onTxPaymentModeChange('));
+  assert.ok(indexHtml.includes('id="eTxMerchant"'));
+  assert.ok(indexHtml.includes('id="eTxDescription"'));
+  assert.ok(appScriptHtml.includes('pending-merchant-input'));
 
   // Execute client renderAccounts() against both Savings/Bank (even with -CC- key) and Credit Card accounts
   const domStubs = {
@@ -363,8 +370,9 @@ test('UI templates have valid script syntax and disable save-rule / row-save opt
     window: { addEventListener: () => {} },
     Chart: undefined
   };
-  vm.runInNewContext(js, uiSandbox);
-  uiSandbox.renderAccounts([
+  const uiCtx = vm.createContext(uiSandbox);
+  vm.runInContext(js, uiCtx);
+  uiCtx.renderAccounts([
     {
       AccountKey: 'AXIS-XX5782',
       Institution: 'Axis Bank',
@@ -407,6 +415,18 @@ test('UI templates have valid script syntax and disable save-rule / row-save opt
   assert.ok(cards[3].includes('Limit used:'));
   assert.ok(cards[3].includes('Total Limit:'));
   assert.ok(cards[3].includes('width:12%'));
+
+  // Test client resolveClientAccountForMode_ mapping
+  vm.runInContext(`appState = {
+    accounts: [
+      { AccountKey: 'CASH', AccountType: 'Cash' },
+      { AccountKey: 'AXIS-XX5782', AccountType: 'Savings / Bank' },
+      { AccountKey: 'ICICI-CC-7744', AccountType: 'Credit Card' }
+    ]
+  };`, uiCtx);
+  assert.equal(uiCtx.resolveClientAccountForMode_('Cash', 'AXIS-XX5782'), 'CASH');
+  assert.equal(uiCtx.resolveClientAccountForMode_('Credit Card', 'CASH'), 'ICICI-CC-7744');
+  assert.equal(uiCtx.resolveClientAccountForMode_('UPI', 'CASH'), 'AXIS-XX5782');
 });
 
 test('Axis structured HTML email syncs with Transaction Info details and formats Telegram alert with Mode/Details/Debited/Date', () => {
@@ -844,4 +864,239 @@ test('apiDeleteTransaction deletes transactions, reverses Manual non-zero balanc
   const cashTx = cashState.spending.transactions.find(t => t.Merchant === 'Fruit Vendor');
   cashState = ctx.apiDeleteTransaction(key, cashTx.TxId, curMonth);
   assert.equal(cashState.accounts.find(a => a.AccountKey === 'CASH').LatestBalance, 2000);
+});
+
+test('updating PaymentMode manually auto-links matching Account and adjusts non-zero balances across Cash, Bank, and Credit Card', () => {
+  const { ctx } = createGasSandbox();
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+  const curMonth = ctx.formatIstMonthKey(new Date());
+  const todayIst = ctx.formatIstDate(new Date());
+
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'CASH',
+    institution: 'Cash Wallet',
+    accountType: 'Cash',
+    balance: 5000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-01 00:00:00',
+    includeInCashBalance: true
+  }, curMonth);
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-XX5782',
+    institution: 'Axis Bank',
+    accountType: 'Savings / Bank',
+    balance: 20000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-01 00:00:00',
+    includeInCashBalance: true
+  }, curMonth);
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'HDFC-XX4321',
+    institution: 'HDFC Bank',
+    accountType: 'Savings / Bank',
+    balance: 15000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-01 00:00:00',
+    includeInCashBalance: true
+  }, curMonth);
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'ICICI-CC-7744',
+    institution: 'ICICI Bank',
+    accountType: 'Credit Card',
+    totalLimit: 100000,
+    limitUsed: 10000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-01 00:00:00',
+    includeInCashBalance: false
+  }, curMonth);
+
+  // 1. Add manual tx selecting paymentMode = 'UPI' (auto-links to first bank AXIS-XX5782)
+  let state = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 1000,
+    merchant: 'Grocery Store',
+    category: 'Groceries',
+    txType: 'Debit',
+    paymentMode: 'UPI'
+  }, curMonth);
+  let tx = state.spending.transactions.find(t => t.Merchant === 'Grocery Store');
+  assert.equal(tx.PaymentMode, 'UPI');
+  assert.equal(tx.AccountKey, 'AXIS-XX5782');
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 19000);
+
+  // 2. Update paymentMode to 'Cash' -> auto-links to CASH, restores AXIS-XX5782 (20000) & deducts CASH (4000)
+  state = ctx.apiReclassifyTransaction(key, {
+    txId: tx.TxId,
+    category: 'Groceries',
+    txType: 'Debit',
+    paymentMode: 'Cash'
+  }, curMonth);
+  tx = state.spending.transactions.find(t => t.TxId === tx.TxId);
+  assert.equal(tx.PaymentMode, 'Cash');
+  assert.equal(tx.AccountKey, 'CASH');
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 20000);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'CASH').LatestBalance, 4000);
+
+  // 3. Update paymentMode to 'Credit Card' -> restores CASH (5000) & deducts ICICI-CC-7744 (limitUsed 10000 -> 11000)
+  state = ctx.apiReclassifyTransaction(key, {
+    txId: tx.TxId,
+    category: 'Groceries',
+    txType: 'Debit',
+    paymentMode: 'Credit Card'
+  }, curMonth);
+  tx = state.spending.transactions.find(t => t.TxId === tx.TxId);
+  assert.equal(tx.PaymentMode, 'Credit Card');
+  assert.equal(tx.AccountKey, 'ICICI-CC-7744');
+  assert.equal(state.accounts.find(a => a.AccountKey === 'CASH').LatestBalance, 5000);
+  const ccAfterDebit = state.accounts.find(a => a.AccountKey === 'ICICI-CC-7744');
+  assert.equal(ccAfterDebit.LatestBalance, 89000);
+  assert.equal(ccAfterDebit.CreditMetrics.limitUsed, 11000);
+
+  // 4. Flip to Credit (refund) on Credit Card -> increases available balance (89000 + 2000 = 91000, limitUsed = 9000)
+  state = ctx.apiReclassifyTransaction(key, {
+    txId: tx.TxId,
+    category: 'Income',
+    txType: 'Credit',
+    paymentMode: 'Credit Card',
+    accountKey: 'ICICI-CC-7744'
+  }, curMonth);
+  const ccAfterCredit = state.accounts.find(a => a.AccountKey === 'ICICI-CC-7744');
+  assert.equal(ccAfterCredit.LatestBalance, 91000);
+  assert.equal(ccAfterCredit.CreditMetrics.limitUsed, 9000);
+
+  // 5. Explicit accountKey override to second bank (HDFC-XX4321) + Debit -> reverses Credit Card (-1000 -> 90000) & deducts HDFC (14000)
+  state = ctx.apiReclassifyTransaction(key, {
+    txId: tx.TxId,
+    category: 'Groceries',
+    txType: 'Debit',
+    paymentMode: 'UPI',
+    accountKey: 'HDFC-XX4321'
+  }, curMonth);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'ICICI-CC-7744').LatestBalance, 90000);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'HDFC-XX4321').LatestBalance, 14000);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-XX5782').LatestBalance, 20000);
+  assert.equal(state.accounts.find(a => a.AccountKey === 'CASH').LatestBalance, 5000);
+});
+
+test('matches accounts by last 4 digits across AXIS-CC-5782 and AXIS-XX5782 without duplicates and supports manual Merchant/Details editing', () => {
+  const threads = [
+    makeMockThread('th-5782-1', [
+      {
+        messageId: 'm-5782-upi',
+        date: new Date('2026-12-06T12:34:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Debit Alert',
+        body: 'Amount Debited:\nINR 250.00\nAccount Number:\nXX5782\nDate & Time:\n06-12-26, 12:34:00 IST\nTransaction Info:\nUPI/P2M/999000111/PAYTMQR887766'
+      }
+    ])
+  ];
+
+  const sandbox = createGasSandbox({ gmailThreads: threads });
+  const { ctx, setGmailThreads } = sandbox;
+  ctx.setupFinanceTracker();
+  const key = ctx.ensureAccessKey_();
+  const todayIst = ctx.formatIstDate(new Date());
+
+  // User already has Axis Savings stored under AXIS-CC-5782 (from earlier CC bill pay email) with Manual balance = 25,000
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'AXIS-CC-5782',
+    institution: 'Axis Bank',
+    accountType: 'Savings / Bank',
+    balance: 25000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-06 09:00:00',
+    includeInCashBalance: true
+  }, '2026-12');
+
+  // Ensure different known banks sharing last 4 digits (HDFC-XX1234 vs SBI-XX1234) stay distinct
+  ctx.apiSaveAccountBalance(key, {
+    accountKey: 'HDFC-XX1234',
+    institution: 'HDFC Bank',
+    accountType: 'Savings / Bank',
+    balance: 10000,
+    balanceMode: 'Manual',
+    effectiveAt: '2026-12-06 09:00:00'
+  }, '2026-12');
+  assert.equal(ctx.findMatchingAccountKey_([
+    { AccountKey: 'AXIS-CC-5782' },
+    { AccountKey: 'HDFC-XX1234' }
+  ], 'SBI-XX1234'), '');
+  assert.equal(ctx.findMatchingAccountKey_([
+    { AccountKey: 'AXIS-CC-5782' },
+    { AccountKey: 'HDFC-XX1234' }
+  ], 'AXIS-XX5782'), 'AXIS-CC-5782');
+
+  // Sync Gmail email parsed as AXIS-XX5782: must match AXIS-CC-5782 by last 4 digits, NOT create duplicate AXIS-XX5782!
+  const syncRes = ctx.syncGmailTransactions();
+  assert.equal(syncRes.importedCount, 1);
+
+  let state = ctx.apiGetDashboardState(key, '2026-12');
+  assert.equal(state.accounts.some(a => a.AccountKey === 'AXIS-XX5782'), false);
+  const axisSaved = state.accounts.find(a => a.AccountKey === 'AXIS-CC-5782');
+  assert.equal(axisSaved.LatestBalance, 24750); // 25000 - 250
+
+  // Also test pre-existing historical tx labeled AXIS-XX5782 when editing TxType/deleting still resolves AXIS-CC-5782
+  const importedTx = state.spending.transactions[0];
+  assert.equal(importedTx.AccountKey, 'AXIS-CC-5782');
+  const origDedupSig = importedTx.DedupSignature;
+
+  // Edit Merchant name & Description manually + save rule (rule should still learn original raw merchant PAYTMQR887766)
+  state = ctx.apiCategorizePending(key, [{
+    txId: importedTx.TxId,
+    category: 'Food & Dining',
+    merchant: 'Tea & Snacks Corner',
+    description: 'Chai with colleagues',
+    note: 'Morning chai',
+    createRule: true
+  }], '2026-12');
+
+  const editedTx = state.spending.transactions.find(t => t.TxId === importedTx.TxId);
+  assert.equal(editedTx.Merchant, 'Tea & Snacks Corner');
+  assert.equal(editedTx.Description, 'Chai with colleagues');
+  assert.equal(editedTx.Category, 'Food & Dining');
+  assert.equal(editedTx.DedupSignature, origDedupSig);
+
+  // Also edit via Edit Transaction modal API (apiReclassifyTransaction)
+  state = ctx.apiReclassifyTransaction(key, {
+    txId: importedTx.TxId,
+    category: 'Income',
+    txType: 'Credit',
+    merchant: 'Snacks Refund',
+    description: 'Refunded via UPI'
+  }, '2026-12');
+  const updatedTx = state.spending.transactions.find(t => t.TxId === importedTx.TxId);
+  assert.equal(updatedTx.Merchant, 'Snacks Refund');
+  assert.equal(updatedTx.Description, 'Refunded via UPI');
+  // Debit -250 flipped to Credit +250 on AXIS-CC-5782 -> 24750 + 500 = 25250
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-CC-5782').LatestBalance, 25250);
+
+  // New email with same raw merchant PAYTMQR887766 matches auto-created rule from originalMerchant
+  setGmailThreads([
+    makeMockThread('th-5782-2', [
+      {
+        messageId: 'm-5782-upi-2',
+        date: new Date('2026-12-06T14:00:00+05:30'),
+        from: 'alerts@axis.bank.in',
+        subject: 'Debit Alert',
+        body: 'Amount Debited:\nINR 100.00\nAccount Number:\nXX5782\nDate & Time:\n06-12-26, 14:00:00 IST\nTransaction Info:\nUPI/P2M/999000222/PAYTMQR887766'
+      }
+    ])
+  ]);
+  const syncRes2 = ctx.syncGmailTransactions();
+  assert.equal(syncRes2.importedCount, 1);
+  assert.equal(syncRes2.newPendingCount, 0);
+
+  // Manual entry targeting AXIS-XX5782 also resolves to AXIS-CC-5782 by last 4 digits
+  state = ctx.apiAddManualTransaction(key, {
+    date: todayIst,
+    amount: 150,
+    merchant: 'Manual Bus Ticket',
+    category: 'Transport & Fuel',
+    txType: 'Debit',
+    paymentMode: 'UPI',
+    accountKey: 'AXIS-XX5782'
+  }, '2026-12');
+  // 25250 - 100 - 150 = 25000
+  assert.equal(state.accounts.find(a => a.AccountKey === 'AXIS-CC-5782').LatestBalance, 25000);
 });

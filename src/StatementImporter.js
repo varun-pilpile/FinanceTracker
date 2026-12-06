@@ -368,6 +368,15 @@ function parseBankStatementCsv(csvText, options) {
 function processBankStatementCsv_(csvText, options, commitToSheet) {
   options = options || {};
   var parsed = parseBankStatementCsv(csvText, options);
+  var existingAccounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var matchedAccountKey = findMatchingAccountKey_(existingAccounts, parsed.accountKey) || parsed.accountKey;
+  if (matchedAccountKey !== parsed.accountKey) {
+    parsed.accountKey = matchedAccountKey;
+    parsed.rows.forEach(function(item) {
+      item.accountKey = matchedAccountKey;
+      item.dedupSignature = buildDedupSignature(item.dateOnly, item.amount, matchedAccountKey, item.merchant);
+    });
+  }
 
   var existingTx = readSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS);
   var existingSigCounts = {};
@@ -491,16 +500,18 @@ function processBankStatementCsv_(csvText, options, commitToSheet) {
   var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
   var accountsByKey = {};
   accounts.forEach(function(a) { accountsByKey[a.AccountKey] = a; });
+  var matchedAccountKey = findMatchingAccountKey_(accountsByKey, parsed.accountKey) || parsed.accountKey;
   var touched = {};
-  var targetAcct = accountsByKey[parsed.accountKey];
+  var targetAcct = accountsByKey[matchedAccountKey];
 
   if (targetAcct && isManualBalanceAccount_(targetAcct)) {
     if (importedBalanceEvents.length > 0) {
+      importedBalanceEvents.forEach(function(ev) { ev.accountKey = matchedAccountKey; });
       applyTransactionEventsToAccounts_(importedBalanceEvents, accountsByKey, touched);
     }
   } else if (options.updateAccountBalance && latestBalRow) {
     updateAccountFromParsedEmail_(accountsByKey, touched, {
-      accountKey: parsed.accountKey,
+      accountKey: matchedAccountKey,
       institution: parsed.institution,
       paymentMode: options.isCreditCard ? 'Credit Card' : 'NetBanking',
       balanceType: options.isCreditCard ? 'Available Credit Limit' : 'Available Balance',

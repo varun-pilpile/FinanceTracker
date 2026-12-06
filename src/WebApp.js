@@ -106,6 +106,7 @@ function apiGetDashboardState(accessKey, monthKey) {
     monthKey: currentMonth,
     availableMonths: availableMonths,
     categories: DEFAULT_CATEGORIES,
+    paymentModes: PAYMENT_MODES,
     assetClasses: ASSET_CLASSES,
     assetClassLiquidity: ASSET_CLASS_LIQUIDITY,
     benchmarks: BENCHMARK_CATALOG,
@@ -167,9 +168,10 @@ function apiDeleteTransaction(accessKey, txId, monthKey) {
   var txAmt = parseAmountNumber(deletedTx.Amount);
   if (acctKey && txAmt > 0) {
     var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+    var matchedDelAcctKey = findMatchingAccountKey_(accounts, acctKey) || acctKey;
     for (var j = 0; j < accounts.length; j++) {
       var acct = accounts[j];
-      if (acct.AccountKey === acctKey && isManualBalanceAccount_(acct)) {
+      if (acct.AccountKey === matchedDelAcctKey && isManualBalanceAccount_(acct)) {
         var anchor = getAccountManualAnchor_(acct);
         if (!anchor || !deletedTx.TxDate || String(deletedTx.TxDate) >= anchor) {
           var oldSign = resolveTransactionBalanceSign_(deletedTx);
@@ -232,8 +234,14 @@ function apiAddManualTransaction(accessKey, txInput, monthKey) {
   var mKey = formatIstMonthKey(txDateObj);
   var cat = String(txInput.category || 'Other').trim();
   var txType = String(txInput.txType || (cat === 'Transfer / CC Bill' ? 'Transfer' : (cat === 'Income' ? 'Credit' : 'Debit')));
-  var accountKey = String(txInput.accountKey || 'CASH').trim() || 'CASH';
-  var paymentMode = txInput.paymentMode || (accountKey === 'CASH' ? 'Cash' : 'Manual');
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var rawAccountKey = String(txInput.accountKey || '').trim();
+  var paymentMode = String(txInput.paymentMode || '').trim();
+  var candidateKey = rawAccountKey || (paymentMode ? resolveAccountKeyForPaymentMode_(paymentMode, accounts, '') : 'CASH');
+  var accountKey = findMatchingAccountKey_(accounts, candidateKey) || candidateKey;
+  if (!paymentMode) {
+    paymentMode = accountKey === 'CASH' ? 'Cash' : 'Other';
+  }
 
   var row = {
     TxId: generateId('TX'),
@@ -256,10 +264,10 @@ function apiAddManualTransaction(accessKey, txInput, monthKey) {
   };
   appendSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS, [row]);
 
-  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var matchedAddAcctKey = findMatchingAccountKey_(accounts, accountKey) || accountKey;
   for (var i = 0; i < accounts.length; i++) {
     var acct = accounts[i];
-    if (acct.AccountKey === accountKey && isManualBalanceAccount_(acct)) {
+    if (acct.AccountKey === matchedAddAcctKey && isManualBalanceAccount_(acct)) {
       var anchor = getAccountManualAnchor_(acct);
       if (!anchor || txDate >= anchor) {
         var sign = txType === 'Credit' ? 1 : -1;

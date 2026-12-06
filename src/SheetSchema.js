@@ -230,6 +230,7 @@ function setupFinanceTracker() {
   txSheet.getRange('B2:C2000').setNumberFormat('@');
   txSheet.getRange('D2:D2000').setNumberFormat('"₹"#,##,##0.00');
   applyDropdownValidation(txSheet, 'E2:E2000', TX_TYPES);
+  applyDropdownValidation(txSheet, 'F2:F2000', PAYMENT_MODES);
   applyDropdownValidation(txSheet, 'J2:J2000', ['Uncategorized'].concat(DEFAULT_CATEGORIES));
 
   var acctSheet = ensureSheet(ss, SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);

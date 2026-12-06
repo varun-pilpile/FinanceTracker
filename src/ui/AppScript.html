@@ -165,7 +165,14 @@
     const txAcctOpts = (hasCashAcct ? [] : ['<option value="CASH">CASH — Cash Wallet</option>']).concat(
       accts.map(a => `<option value="${esc(a.AccountKey)}">${esc(a.AccountKey)} — ${esc(a.Institution)}</option>`)
     );
-    document.getElementById('mTxAccount').innerHTML = txAcctOpts.join('');
+    const txAcctHtml = txAcctOpts.join('');
+    document.getElementById('mTxAccount').innerHTML = txAcctHtml;
+    document.getElementById('eTxAccount').innerHTML = txAcctHtml;
+
+    const modes = data.paymentModes || ['UPI', 'Cash', 'Credit Card', 'Debit Card', 'NetBanking', 'ATM', 'Other'];
+    const modeOptsHtml = modes.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    document.getElementById('mTxPaymentMode').innerHTML = modeOptsHtml;
+    document.getElementById('eTxPaymentMode').innerHTML = modeOptsHtml;
 
     const marketHoldings = data.investments.holdings.filter(h => h.DataSource === 'amfi' || h.DataSource === 'yahoo');
     document.getElementById('cmpHoldingSelect').innerHTML = '<option value="">-- Custom Mutual Fund / Share --</option>' +
@@ -379,7 +386,7 @@
               <td>${esc(String(t.TxDate).slice(0, 10))}</td>
               <td>${esc(t.Merchant)}${t.Note ? '<div class="muted">' + esc(t.Note) + '</div>' : ''}</td>
               <td>${esc(t.Category)}</td>
-              <td>${esc(t.PaymentMode)}</td>
+              <td>${esc(t.PaymentMode)}${t.AccountKey ? '<div class="muted" style="font-size:0.74rem;">' + esc(t.AccountKey) + '</div>' : ''}</td>
               <td>${esc(t.TxType)}</td>
               <td><strong>${inr(t.Amount)}</strong></td>
               <td>
@@ -464,6 +471,7 @@
             <option value="">-- Choose Category --</option>
             ${categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
           </select>
+          <input type="text" class="input pending-merchant-input" value="${esc(tx.Merchant || '')}" placeholder="Merchant name" />
           <input type="text" class="input pending-note-input" placeholder="Note (optional)" />
           <label class="checkbox-row" style="font-size:0.8rem;">
             <input type="checkbox" class="pending-rule-chk" /> Save rule
@@ -486,9 +494,11 @@
   function collectPendingUpdate(card) {
     const cat = card.querySelector('.pending-cat-select').value;
     if (!cat) return null;
+    const merchantInput = card.querySelector('.pending-merchant-input');
     return {
       txId: card.dataset.txId,
       category: cat,
+      merchant: merchantInput ? merchantInput.value.trim() : undefined,
       note: card.querySelector('.pending-note-input').value.trim(),
       createRule: card.querySelector('.pending-rule-chk').checked
     };
@@ -818,18 +828,57 @@
     return new Date(Date.now() + 19800000).toISOString();
   }
 
+  function resolveClientAccountForMode_(mode, curKey) {
+    const accts = (appState && appState.accounts) ? appState.accounts : [];
+    const isCc = (a) => {
+      if (!a) return false;
+      const t = String(a.AccountType || '').trim();
+      return t ? t.toLowerCase() === 'credit card' : /-CC-/i.test(String(a.AccountKey || ''));
+    };
+    const isCash = (a) => a && (a.AccountKey === 'CASH' || String(a.AccountType || '').trim() === 'Cash');
+    const curAcct = accts.find(a => a.AccountKey === curKey);
+
+    if (mode === 'Cash') {
+      const cashAcct = accts.find(isCash);
+      return cashAcct ? cashAcct.AccountKey : 'CASH';
+    }
+    if (mode === 'Credit Card') {
+      if (isCc(curAcct)) return curAcct.AccountKey;
+      const ccAcct = accts.find(isCc);
+      return ccAcct ? ccAcct.AccountKey : curKey;
+    }
+    if (['UPI', 'Debit Card', 'NetBanking', 'ATM'].includes(mode)) {
+      if (curAcct && !isCc(curAcct) && !isCash(curAcct)) return curAcct.AccountKey;
+      const bankAcct = accts.find(a => !isCc(a) && !isCash(a));
+      return bankAcct ? bankAcct.AccountKey : curKey;
+    }
+    return curKey;
+  }
+
+  function onTxPaymentModeChange(modeSelId, acctSelId) {
+    const mode = document.getElementById(modeSelId).value;
+    const acctSel = document.getElementById(acctSelId);
+    const resolved = resolveClientAccountForMode_(mode, acctSel.value);
+    if (resolved && Array.from(acctSel.options).some(o => o.value === resolved)) {
+      acctSel.value = resolved;
+    }
+  }
+
   function openManualTxModal() {
     document.getElementById('mTxDate').value = nowIstIso_().slice(0, 10);
     document.getElementById('mTxAmount').value = '';
     document.getElementById('mTxMerchant').value = '';
-    document.getElementById('mTxAccount').value = 'CASH';
+    document.getElementById('mTxPaymentMode').value = 'Cash';
+    document.getElementById('mTxAccount').value = resolveClientAccountForMode_('Cash', 'CASH') || 'CASH';
     document.getElementById('mTxNote').value = '';
     showModal('manualTxModal');
   }
 
   async function submitManualTx() {
     const acctSel = document.getElementById('mTxAccount');
+    const modeSel = document.getElementById('mTxPaymentMode');
     const accountKey = acctSel ? (acctSel.value || 'CASH') : 'CASH';
+    const paymentMode = modeSel ? (modeSel.value || (accountKey === 'CASH' ? 'Cash' : 'Other')) : 'Cash';
     const payload = {
       date: document.getElementById('mTxDate').value,
       amount: document.getElementById('mTxAmount').value,
@@ -837,7 +886,7 @@
       category: document.getElementById('mTxCategory').value,
       txType: document.getElementById('mTxType').value,
       accountKey: accountKey,
-      paymentMode: accountKey === 'CASH' ? 'Cash' : 'Manual',
+      paymentMode: paymentMode,
       note: document.getElementById('mTxNote').value
     };
     const state = await callServer('apiAddManualTransaction', payload, document.getElementById('monthSelector').value);
@@ -1077,9 +1126,44 @@
       ${esc(t.TxDate)} • ${esc(t.PaymentMode)} • ${esc(t.AccountKey)}<br>
       <span class="muted">${esc(String(t.Description || '').slice(0, 140))}</span>
     `;
+    document.getElementById('eTxMerchant').value = t.Merchant || '';
+    document.getElementById('eTxDescription').value = t.Description || '';
     const catSel = document.getElementById('eTxCategory');
     catSel.value = t.Category && t.Category !== 'Uncategorized' ? t.Category : 'Other';
     document.getElementById('eTxType').value = t.TxType || 'Debit';
+
+    const modeSel = document.getElementById('eTxPaymentMode');
+    const rawMode = String(t.PaymentMode || 'Other').trim() || 'Other';
+    if (!Array.from(modeSel.options).some(o => o.value === rawMode)) {
+      const opt = document.createElement('option');
+      opt.value = rawMode;
+      opt.textContent = rawMode;
+      modeSel.appendChild(opt);
+    }
+    modeSel.value = rawMode;
+
+    const acctSel = document.getElementById('eTxAccount');
+    const rawAcct = String(t.AccountKey || 'CASH').trim() || 'CASH';
+    let targetAcct = rawAcct;
+    const acctOpts = Array.from(acctSel.options);
+    if (!acctOpts.some(o => o.value === targetAcct)) {
+      const m4 = /(\d{4})$/.exec(rawAcct);
+      const rawBank = rawAcct.split(/[-_\s]/)[0].toUpperCase();
+      const last4Match = m4
+        ? (acctOpts.find(o => o.value.endsWith(m4[1]) && o.value.split(/[-_\s]/)[0].toUpperCase() === rawBank) ||
+           acctOpts.find(o => o.value.endsWith(m4[1])))
+        : null;
+      if (last4Match) {
+        targetAcct = last4Match.value;
+      } else {
+        const opt = document.createElement('option');
+        opt.value = rawAcct;
+        opt.textContent = rawAcct;
+        acctSel.appendChild(opt);
+      }
+    }
+    acctSel.value = targetAcct;
+
     document.getElementById('eTxNote').value = t.Note || '';
     document.getElementById('eTxCreateRule').checked = false;
     document.getElementById('eTxRulePattern').value = t.Merchant || '';
@@ -1106,8 +1190,12 @@
     try {
       const payload = {
         txId: document.getElementById('eTxId').value,
+        merchant: document.getElementById('eTxMerchant').value.trim(),
+        description: document.getElementById('eTxDescription').value.trim(),
         category: document.getElementById('eTxCategory').value,
         txType: document.getElementById('eTxType').value,
+        paymentMode: document.getElementById('eTxPaymentMode').value,
+        accountKey: document.getElementById('eTxAccount').value,
         note: document.getElementById('eTxNote').value.trim(),
         createRule: document.getElementById('eTxCreateRule').checked,
         rulePattern: document.getElementById('eTxRulePattern').value.trim(),

@@ -128,11 +128,18 @@ function applyManualCategorizations(updates) {
 
   var txRows = readSheetObjects(SHEET_NAMES.TRANSACTIONS, HEADERS.TRANSACTIONS);
   var ruleRows = readSheetObjects(SHEET_NAMES.CATEGORY_RULES, HEADERS.CATEGORY_RULES);
+  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
+  var accountsByKey = {};
+  accounts.forEach(function(a) { accountsByKey[a.AccountKey] = a; });
+
   var txById = {};
-  var oldSignsById = {};
+  var oldStatesById = {};
   txRows.forEach(function(r) {
     txById[r.TxId] = r;
-    oldSignsById[r.TxId] = resolveTransactionBalanceSign_(r);
+    oldStatesById[r.TxId] = {
+      accountKey: String(r.AccountKey || '').trim(),
+      sign: resolveTransactionBalanceSign_(r)
+    };
   });
 
   var nowStr = formatIstDateTime(new Date());
@@ -145,9 +152,10 @@ function applyManualCategorizations(updates) {
   updates.forEach(function(upd) {
     var row = txById[upd.txId];
     if (!row) return;
-    var cat = String(upd.category || '').trim();
+    var cat = String(upd.category || row.Category || '').trim();
     if (!cat || cat === 'Uncategorized') return;
 
+    var originalMerchant = row.Merchant;
     row.Category = cat;
     if (upd.txType && TX_TYPES.indexOf(upd.txType) !== -1) {
       row.TxType = upd.txType;
@@ -156,6 +164,25 @@ function applyManualCategorizations(updates) {
     } else if (cat === 'Income') {
       row.TxType = 'Credit';
     }
+    if (upd.merchant !== undefined) {
+      var trimmedMerchant = String(upd.merchant || '').trim();
+      if (trimmedMerchant) {
+        row.Merchant = trimmedMerchant;
+      }
+    }
+    if (upd.description !== undefined) {
+      row.Description = String(upd.description || '').trim();
+    }
+    var newMode = upd.paymentMode !== undefined ? String(upd.paymentMode || '').trim() : '';
+    if (newMode) {
+      row.PaymentMode = newMode;
+    }
+    if (upd.accountKey !== undefined && String(upd.accountKey || '').trim() !== '') {
+      var rawNewAcct = String(upd.accountKey).trim();
+      row.AccountKey = findMatchingAccountKey_(accountsByKey, rawNewAcct) || rawNewAcct;
+    } else if (newMode) {
+      row.AccountKey = resolveAccountKeyForPaymentMode_(newMode, accounts, row.AccountKey);
+    }
     if (upd.note !== undefined) {
       row.Note = String(upd.note || '');
     }
@@ -163,7 +190,7 @@ function applyManualCategorizations(updates) {
     row.CategorizedAt = nowStr;
     dirtyTxMap[row.TxId] = row;
 
-    var pattern = String(upd.rulePattern || row.Merchant || '').trim();
+    var pattern = String(upd.rulePattern || originalMerchant || row.Merchant || '').trim();
     var txOverride = row.TxType === 'Transfer' ? 'Transfer' : (row.TxType === 'Credit' ? 'Credit' : '');
 
     if (upd.createRule && pattern) {
@@ -272,22 +299,50 @@ function applyManualCategorizations(updates) {
     });
   }
 
-  // Reflect TxType sign flips (e.g. Debit <-> Credit) on non-zero Manual Balance accounts
-  var accounts = readSheetObjects(SHEET_NAMES.ACCOUNTS, HEADERS.ACCOUNTS);
-  var accountsByKey = {};
-  accounts.forEach(function(a) { accountsByKey[a.AccountKey] = a; });
+  // Reflect TxType sign flips and/or AccountKey moves (matching by full key or last 4 digits)
   var touchedAccounts = {};
   dirtyList.forEach(function(row) {
-    var acct = accountsByKey[row.AccountKey];
-    if (!acct || !isManualBalanceAccount_(acct)) return;
-    var anchor = getAccountManualAnchor_(acct);
-    if (anchor && row.TxDate && String(row.TxDate) < anchor) return;
-    var oldSign = oldSignsById[row.TxId];
+    var oldState = oldStatesById[row.TxId] || { accountKey: String(row.AccountKey || '').trim(), sign: resolveTransactionBalanceSign_(row) };
+    var resolvedOldKey = findMatchingAccountKey_(accountsByKey, oldState.accountKey) || oldState.accountKey;
+    var newAccountKey = String(row.AccountKey || '').trim();
+    var resolvedNewKey = findMatchingAccountKey_(accountsByKey, newAccountKey) || newAccountKey;
     var newSign = resolveTransactionBalanceSign_(row);
-    if (oldSign === newSign) return;
-    var delta = round2((newSign - oldSign) * parseAmountNumber(row.Amount));
-    if (adjustManualAccountBalance_(acct, delta, row.TxDate, row.Merchant || row.TxId)) {
-      touchedAccounts[row.AccountKey] = true;
+    var amt = parseAmountNumber(row.Amount);
+    if (!(amt > 0)) return;
+
+    if (resolvedOldKey === resolvedNewKey) {
+      var acct = accountsByKey[resolvedNewKey];
+      if (!acct || !isManualBalanceAccount_(acct)) return;
+      var anchor = getAccountManualAnchor_(acct);
+      if (anchor && row.TxDate && String(row.TxDate) < anchor) return;
+      if (oldState.sign === newSign) return;
+      var delta = round2((newSign - oldState.sign) * amt);
+      if (adjustManualAccountBalance_(acct, delta, row.TxDate, row.Merchant || row.TxId)) {
+        touchedAccounts[resolvedNewKey] = true;
+      }
+      return;
+    }
+
+    var oldAcct = accountsByKey[resolvedOldKey];
+    if (oldAcct && isManualBalanceAccount_(oldAcct)) {
+      var oldAnchor = getAccountManualAnchor_(oldAcct);
+      if (!oldAnchor || !row.TxDate || String(row.TxDate) >= oldAnchor) {
+        var reverseDelta = round2(-oldState.sign * amt);
+        if (adjustManualAccountBalance_(oldAcct, reverseDelta, '', 'Moved: ' + (row.Merchant || row.TxId))) {
+          touchedAccounts[resolvedOldKey] = true;
+        }
+      }
+    }
+
+    var newAcct = accountsByKey[resolvedNewKey];
+    if (newAcct && isManualBalanceAccount_(newAcct)) {
+      var newAnchor = getAccountManualAnchor_(newAcct);
+      if (!newAnchor || !row.TxDate || String(row.TxDate) >= newAnchor) {
+        var applyDelta = round2(newSign * amt);
+        if (adjustManualAccountBalance_(newAcct, applyDelta, row.TxDate, row.Merchant || row.TxId)) {
+          touchedAccounts[resolvedNewKey] = true;
+        }
+      }
     }
   });
   persistTouchedAccounts_(accountsByKey, touchedAccounts);

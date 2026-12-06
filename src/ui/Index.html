@@ -304,9 +304,14 @@
             <option value="Transfer">Transfer (Outflow)</option>
           </select>
         </label>
-        <label>Account / Wallet
-          <select id="mTxAccount" class="input"></select>
-        </label>
+        <div class="two-col-mini">
+          <label>Mode of Payment
+            <select id="mTxPaymentMode" class="input" onchange="onTxPaymentModeChange('mTxPaymentMode', 'mTxAccount')"></select>
+          </label>
+          <label>Account / Wallet
+            <select id="mTxAccount" class="input"></select>
+          </label>
+        </div>
         <label>Note <input id="mTxNote" type="text" class="input" /></label>
       </div>
       <div class="modal-actions">
@@ -382,6 +387,8 @@
       <input type="hidden" id="eTxId" />
       <div id="eTxInfo" class="muted" style="margin-bottom:10px;background:#f8fafc;padding:8px 10px;border-radius:8px;"></div>
       <div class="form-stack">
+        <label>Merchant <input id="eTxMerchant" type="text" class="input" placeholder="e.g. Swiggy or Supermarket" /></label>
+        <label>Details / Description <input id="eTxDescription" type="text" class="input" placeholder="Transaction details" /></label>
         <label>Category <select id="eTxCategory" class="input" onchange="onEditTxCategoryChange()"></select></label>
         <label>Transaction Type
           <select id="eTxType" class="input">
@@ -390,6 +397,14 @@
             <option value="Credit">Credit (Income / Refund)</option>
           </select>
         </label>
+        <div class="two-col-mini">
+          <label>Mode of Payment
+            <select id="eTxPaymentMode" class="input" onchange="onTxPaymentModeChange('eTxPaymentMode', 'eTxAccount')"></select>
+          </label>
+          <label>Account / Wallet
+            <select id="eTxAccount" class="input"></select>
+          </label>
+        </div>
         <label>Note <input id="eTxNote" type="text" class="input" /></label>
         <label class="checkbox-row">
           <input id="eTxCreateRule" type="checkbox" /> Save / update rule for future transactions from this merchant
